@@ -322,6 +322,10 @@ class Run:
     def collect(self):
         time.sleep(self.args.warmup)
         self.owned()
+        properties = self.cmd([self.p["xprop"], "-root", "GAMESCOPE_FPS_LIMIT", "GAMESCOPE_FPS_LIMITER_MODE",
+                               "GAMESCOPE_FOCUSED_APP", "GAMESCOPE_FOCUSED_APP_GFX", "GAMESCOPE_DISPLAY_REFRESH_RATE"],
+                              env=self.game_env())
+        (self.out/"gamescope-properties.txt").write_text(properties)
         self.toggle_logging()
         def game_logs():
             return [p for p in self.out.glob("*.csv") if "sekiro" in p.name.lower() and "summary" not in p.name.lower()]
