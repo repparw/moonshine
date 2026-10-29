@@ -268,7 +268,12 @@ class Run:
 
     def game_key(self, key):
         self.owned()
-        self.cmd([self.p["xdotool"], "key", "--clearmodifiers", key], env=self.game_env())
+        env = self.game_env()
+        self.cmd([self.p["xdotool"], "keydown", key], env=env)
+        try:
+            time.sleep(.15)
+        finally:
+            self.cmd([self.p["xdotool"], "keyup", key], env=env)
 
     def toggle_logging(self):
         self.owned()

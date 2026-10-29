@@ -9,6 +9,16 @@ import benchmark_sekiro as bench
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_menu_key_released_when_hold_is_interrupted(self):
+        run = object.__new__(bench.Run)
+        run.p = {"xdotool": "xdotool"}
+        with patch.object(run, "owned"), patch.object(run, "game_env", return_value={}), \
+             patch.object(run, "cmd") as cmd, patch.object(bench.time, "sleep", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                run.game_key("Return")
+        self.assertEqual([call.args[0] for call in cmd.call_args_list],
+                         [["xdotool", "keydown", "Return"], ["xdotool", "keyup", "Return"]])
+
     def test_only_sekiro_launch_option_changes_and_roundtrips(self):
         text = '"apps" { "814380" { "LaunchOptions" "old\\\" option" } "1" { "LaunchOptions" "other" } }'
         before = bench.steam_option(text)
