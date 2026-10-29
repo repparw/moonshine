@@ -15,7 +15,13 @@ From the repo root, run `python3 tools/tv/verify_tv.py plan` with the paired hos
 
 Use `python3 tools/tv/verify_tv.py doctor --device <alias> --app-id <app-id>` to query running apps through `ares-launch`. If Moonlight is already running, do not interrupt it. If TV access is not authorized or any identifier is unknown, stop with a concrete blocker.
 
-Only an explicit `start ... --confirm --out <empty-folder>` contacts the TV with a launch request. The helper refuses to start a second Moonlight when the first is listed as running. The CLI response is not proof of a started video stream.
+`start ... --confirm --out <empty-folder>`, `run ... --confirm`, and the authorized game benchmark can request a launch. They refuse to start a second Moonlight when the first is listed as running. The CLI response is not proof of a started video stream.
+
+## Repeatable game measurements
+
+For an already configured Sekiro profile, use `python3 tools/tv/benchmark_sekiro.py --profile <private-profile.json> --no-hdr --confirm`. Read the README's benchmark section for settings and evidence. This command handles direct Steam launch, checkpoint verification, camera motion, per-game frame logging, client statistics, normal UI stop, and restoration. Reuse the existing local profile and checkpoint rather than rediscovering device identifiers or rebuilding this workflow. Physical TV use still requires authorization.
+
+The complete SDR workflow has passed repeated LG C3 runs, including automatic cleanup. An interrupted run also restored settings. PASS means the harness collected valid evidence and cleaned up; inspect actual game and received frame rates, source resolution and TV HDR state before making performance claims. Physical 120 Hz presentation remains unverified.
 
 ## Drive
 
@@ -43,4 +49,4 @@ Keep the evidence under `target/tv-verification/` after the app stops. If the ap
 python3 -m unittest discover -s tools/tv -p 'test_*.py'
 ```
 
-These exercise only dry-run construction and refusal to interrupt an active app. The skill and helper remain **provisional until a real LG C3 session validates parameterized launch**. If the installed Moonlight client differs from the source, update the helper and this skill only after proving the observed behavior.
+These exercise command safety, host checks, settings editing, frame-log validation and refusal to control changed sessions. Installed-client parameterized launch and the SDR benchmark lifecycle have been tested on the LG C3. If the installed Moonlight client differs from the source or verified UI, update the helper only after checking the observed behavior.
