@@ -81,6 +81,7 @@ class Run:
         self.original_graphics = None
         self.original_save = None
         self.original_tv = None
+        self.tv_state = None
         self.tray_was_active = False
         self.report = {"status": "RUNNING", "started_utc": self.started,
                        "physical_presentation_verified": False, "cleanup_complete": False}
@@ -195,6 +196,10 @@ class Run:
             raise RuntimeError("existing game or Gamescope workload")
         if self.p["app_id"] in verify_tv.running_apps(verify_tv.get_running(self.p["device"])):
             raise RuntimeError("Moonlight is already running")
+        tv = bounded_tv.tv_status(self.p["ssh_alias"])
+        self.tv_state = bounded_tv.state_guard(self.out, self.p["ssh_alias"], self.p["device"], self.p["app_id"],
+                                               lambda device: verify_tv.running_apps(verify_tv.get_running(device)))
+        self.tv_state.begin()
         tv = bounded_tv.tv_status(self.p["ssh_alias"])
         bounded_tv.require_idle_tv(tv)
         self.save("tv-before.json", tv)
@@ -475,6 +480,11 @@ class Run:
             raise RuntimeError("; ".join(errors))
         self.report["cleanup_complete"] = True
 
+    def restore_tv_state(self):
+        if self.tv_state is not None and self.tv_state.state is not None:
+            self.tv_state.restore()
+            self.report["tv_state_restored"] = True
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -518,7 +528,7 @@ def main(argv=None):
         finally:
             for s in old:
                 signal.signal(s, signal.SIG_IGN)
-            for action in (run.stop, run.restore):
+            for action in (run.stop, run.restore, run.restore_tv_state):
                 try:
                     action()
                 except Exception as exc:
@@ -529,10 +539,20 @@ def main(argv=None):
             except Exception as exc:
                 run.report["journal_error"] = str(exc)
                 run.report["status"] = "FAIL"
+            if run.report.get("cleanup_errors"):
+                run.report["cleanup_complete"] = False
+            if run.tv_state is None or run.tv_state.state is None:
+                run.report["next_action"] = "No TV state was changed by the state guard. Resolve the reported error before retrying; do not use a failed run as performance evidence."
+            elif run.tv_state.registry.exists():
+                run.report["next_action"] = "Stop only the owned test through its normal UI, then run: " + run.tv_state.next_action(profile["device"])
+            elif run.report.get("cleanup_errors"):
+                run.report["next_action"] = "TV audio is restored, but review cleanup_errors and finish the listed restoration before another run."
+            else:
+                run.report["next_action"] = "TV state is restored. Inspect matched client/game evidence before drawing performance conclusions; no action is required on the TV."
             run.save("report.json",run.report)
             for s, handler in old.items():
                 signal.signal(s,handler)
-        print(json.dumps({"status":run.report["status"],"report":str(run.out/"report.json")}))
+        print(json.dumps({"status":run.report["status"],"report":str(run.out/"report.json"),"next_action":run.report["next_action"]}))
         return 0 if run.report["status"] == "PASS" else 1
 
 

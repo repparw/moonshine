@@ -39,14 +39,14 @@ def running_apps(status):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "doctor", "start", "collect", "run"))
+    parser.add_argument("action", choices=("plan", "doctor", "start", "collect", "run", "restore-state"))
     parser.add_argument("--device", required=True, help="existing webOS CLI device alias, not an IP address")
     parser.add_argument("--app-id", required=True, help="Moonlight's installed webOS app ID")
     parser.add_argument("--host-uuid", help="UUID of Moonshine host as known to Moonlight")
     parser.add_argument("--host-app-id", type=int, help="positive integer app ID advertised by Moonshine")
     parser.add_argument("--out", type=Path, help="run's evidence directory (required for start/collect)")
     parser.add_argument("--confirm", action="store_true", help="explicitly allow modifying the TV's running app")
-    parser.add_argument("--ssh-alias", help="explicit SSH alias for read-only webOS status")
+    parser.add_argument("--ssh-alias", help="explicit SSH alias for webOS status and guarded mute restoration")
     parser.add_argument("--host-pid", type=int, help="local Moonshine server PID")
     parser.add_argument("--host-port", type=int, default=47989)
     parser.add_argument("--journal-unit", help="systemd unit supplying host journal")
@@ -55,6 +55,25 @@ def main(argv=None):
     parser.add_argument("--interval", type=int, default=15, help="sample interval in seconds")
     parser.add_argument("--settings-confirmed", action="store_true", help="confirm client settings are preconfigured")
     args = parser.parse_args(argv)
+
+    if args.action == "restore-state":
+        if not (args.confirm and args.out and args.ssh_alias):
+            parser.error("restore-state requires --confirm, --out and --ssh-alias")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.ssh_alias) or args.ssh_alias.startswith("-"):
+            parser.error("invalid SSH alias")
+        import bounded_tv
+        with open(bounded_tv.LOCK_PATH, "a") as lock:
+            import fcntl
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                state = bounded_tv.state_guard(args.out, args.ssh_alias, args.device, args.app_id,
+                                               lambda device: running_apps(get_running(device)))
+                state.restore()
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                print(f"TV restoration deferred: {exc}", file=sys.stderr)
+                return 2
+        print(json.dumps({"tv_state_restored": True, "next_action": "TV state restored; retain this run's evidence. No TV action is required."}))
+        return 0
 
     if args.action in ("plan", "start", "run"):
         if not args.host_uuid or args.host_app_id is None or args.host_app_id <= 0:

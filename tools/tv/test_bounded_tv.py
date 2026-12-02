@@ -10,10 +10,12 @@ from unittest.mock import patch
 
 import verify_tv
 import bounded_tv
+import tv_state
 
 UUID = "123e4567-e89b-12d3-a456-426614174000"
-TV = {"foreground": {"returnValue": True, "appId": "com.webos.app.home"},
-      "video": {"returnValue": True, "video": [{"connected": False}]}, "volume": {"returnValue": True, "muteStatus": True}}
+TV = {"power": {"returnValue": True, "state": "ACTIVE", "sub state": "active"},
+      "foreground": {"returnValue": True, "appId": "com.webos.app.home"},
+      "video": {"returnValue": True, "video": [{"connected": False}]}, "volume": {"returnValue": True, "muteStatus": True, "volume": 7}}
 
 
 class BoundedTests(unittest.TestCase):
@@ -23,6 +25,9 @@ class BoundedTests(unittest.TestCase):
         lock_patch = patch.object(bounded_tv, "LOCK_PATH", str(Path(self.temp.name)/"test.lock"))
         lock_patch.start()
         self.addCleanup(lock_patch.stop)
+        state_patch = patch.object(tv_state, "STATE_PATH", Path(self.temp.name) / "pending.json")
+        state_patch.start()
+        self.addCleanup(state_patch.stop)
         self.out = Path(self.temp.name) / "new"
         self.args = ["run", "--device", "tv", "--ssh-alias", "tv-ssh", "--app-id", "com.example.app",
                      "--host-uuid", UUID, "--host-app-id", "1", "--host-pid", "123", "--journal-unit", "host.service",
@@ -72,7 +77,7 @@ class BoundedTests(unittest.TestCase):
                 self.assertEqual(self.run_simulated(host=lambda *a: (_ for _ in ()).throw(OSError(error))), 2)
                 self.assertFalse(self.report()["launch_attempted"])
 
-    def test_unknown_or_unmuted_tv_refused(self):
+    def test_unknown_or_active_tv_refused(self):
         for tv in ({**TV, "volume": {"muteStatus": False}}, {**TV, "foreground": {}},
                    {**TV, "foreground": {"appId": "com.example.other"}},
                    {**TV, "video": {"video": [{"connected": True}]}}, {**TV, "video": {}}):
@@ -108,21 +113,60 @@ class BoundedTests(unittest.TestCase):
         self.assertEqual(self.report(), report)
 
     def test_tv_becoming_active_before_launch_is_refused(self):
-        statuses = iter([TV, {**TV, "video": {"video": [{"connected": True}]}}])
-        self.assertEqual(self.run_simulated(tv=lambda *a: next(statuses)), 2)
+        def status(*args):
+            return {**TV, "video": {"video": [{"connected": True}]}} if any(command[0] == "journalctl" for command in self.commands) else TV
+        self.assertEqual(self.run_simulated(tv=status), 2)
         self.assertFalse(self.report()["launch_attempted"])
 
     def test_interrupt_after_launch_leaves_session_and_report(self):
-        calls = iter([TV, TV, KeyboardInterrupt()])
+        interrupted = []
         def status(*args):
-            value = next(calls)
-            if isinstance(value, BaseException):
-                raise value
-            return value
+            if not interrupted and any(command[0] == "ares-launch" and "--running" not in command for command in self.commands):
+                interrupted.append(True)
+                raise KeyboardInterrupt
+            return TV
         self.assertEqual(self.run_simulated(tv=status), 130)
         self.assertEqual(self.report()["phase"], "interrupted")
         self.assertTrue(self.report()["launch_request_accepted"])
         self.assertFalse(any("--close" in c for c in self.commands))
+
+    def test_unmuted_idle_tv_is_muted_and_restored(self):
+        status = json.loads(json.dumps(TV))
+        status["volume"]["muteStatus"] = False
+        actions = []
+        def request(alias, endpoint, data):
+            self.assertEqual(endpoint, "com.webos.audio/setMuted")
+            self.assertTrue((self.out / "tv-state.json").exists())
+            actions.append(data["muted"])
+            status["volume"]["muteStatus"] = data["muted"]
+        with patch.object(bounded_tv, "tv_request", side_effect=request):
+            self.assertEqual(self.run_simulated(tv=lambda *args: status), 0)
+        self.assertEqual(actions, [True, False])
+        self.assertTrue(self.report()["tv_state_restored"])
+
+    def test_restore_state_requires_confirmation_before_device_access(self):
+        with patch("subprocess.run") as command, self.assertRaises(SystemExit):
+            verify_tv.main(["restore-state", "--device", "tv", "--ssh-alias", "tv-ssh",
+                            "--app-id", "com.example.app", "--out", str(self.out)])
+        command.assert_not_called()
+
+    def test_recovery_command_restores_original_mute_from_durable_journal(self):
+        status = json.loads(json.dumps(TV))
+        status["volume"]["muteStatus"] = False
+        self.out.mkdir()
+        def request(alias, endpoint, data):
+            self.assertEqual(endpoint, "com.webos.audio/setMuted")
+            status["volume"]["muteStatus"] = data["muted"]
+        with patch.object(bounded_tv, "tv_status", side_effect=lambda alias: status), \
+             patch.object(bounded_tv, "tv_request", side_effect=request), \
+             patch("subprocess.run", side_effect=self.command):
+            guard = bounded_tv.state_guard(self.out, "tv-ssh", "tv", "com.example.app", lambda device: [])
+            guard.begin()
+            self.assertTrue(status["volume"]["muteStatus"])
+            self.assertEqual(verify_tv.main(["restore-state", "--device", "tv", "--ssh-alias", "tv-ssh",
+                                            "--app-id", "com.example.app", "--out", str(self.out), "--confirm"]), 0)
+            self.assertFalse(status["volume"]["muteStatus"])
+            self.assertFalse(tv_state.STATE_PATH.exists())
 
     def test_lock_refuses_concurrent_run(self):
         with open(bounded_tv.LOCK_PATH, "a") as lock:
@@ -176,11 +220,11 @@ server.serve_forever()
 class TvStatusTests(unittest.TestCase):
     def test_queries_videooutput_service(self):
         responses = iter([
-            json.dumps(TV["foreground"]), json.dumps(TV["video"]), json.dumps(TV["volume"])
+            json.dumps(TV["power"]), json.dumps(TV["foreground"]), json.dumps(TV["video"]), json.dumps(TV["volume"])
         ])
         with patch.object(bounded_tv, "checked", side_effect=lambda cmd: next(responses)) as checked:
             self.assertEqual(bounded_tv.tv_status("tv"), TV)
-        self.assertIn("luna://com.webos.service.videooutput/getStatus", checked.call_args_list[1].args[0])
+        self.assertIn("luna://com.webos.service.videooutput/getStatus", checked.call_args_list[2].args[0])
 
 
 if __name__ == "__main__":

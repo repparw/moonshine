@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -15,6 +16,8 @@ import time
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+
+from tv_state import TvState
 
 LOCK_PATH = "/tmp/moonshine-tv-verification.lock"
 
@@ -66,17 +69,28 @@ def host_status(pid, port, host_uuid):
     return raw.decode("utf-8")
 
 
+def tv_request(alias, endpoint, data):
+    raw = checked(["ssh", "-tt", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", alias,
+                   "luna-send", "-n", "1", "-w", "3000", "luna://" + endpoint, shlex.quote(json.dumps(data))])
+    result = json.loads(raw)
+    if not isinstance(result, dict) or result.get("returnValue") is not True:
+        raise RuntimeError(f"TV service unavailable: {endpoint}")
+    return result
+
+
+def state_guard(out, alias, device, app_id, running):
+    return TvState(out, alias, app_id, lambda: tv_status(alias),
+                   lambda muted: tv_request(alias, "com.webos.audio/setMuted", {"muted": muted}),
+                   lambda: running(device))
+
+
 def tv_status(alias):
     result = {}
-    for name, endpoint in (("foreground", "com.webos.applicationManager/getForegroundAppInfo"),
+    for name, endpoint in (("power", "com.webos.service.tvpower/power2/getPowerState"),
+                           ("foreground", "com.webos.applicationManager/getForegroundAppInfo"),
                            ("video", "com.webos.service.videooutput/getStatus"),
                            ("volume", "com.webos.audio/getVolume")):
-        raw = checked(["ssh", "-tt", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", alias,
-                       "luna-send", "-n", "1", "-w", "3000", "luna://" + endpoint, "'{}'"])
-        data = json.loads(raw)
-        if not isinstance(data, dict) or data.get("returnValue") is not True:
-            raise RuntimeError(f"TV {name} status unavailable")
-        result[name] = data
+        result[name] = tv_request(alias, endpoint, {})
     return result
 
 
@@ -110,15 +124,18 @@ def run(args, cli, get_running, running_apps):
               "settings": "Operator confirmed client settings are preconfigured; settings are not read or changed.",
               "launch_request_accepted": False}
     launch_attempted = False
-    old_term = signal.getsignal(signal.SIGTERM)
+    state = None
+    exit_code = 0
+    old_signals = {value: signal.getsignal(value) for value in (signal.SIGINT, signal.SIGTERM)}
 
     def interrupt(signum, frame):
         raise KeyboardInterrupt
 
     try:
-        out.mkdir(parents=True, exist_ok=False)
+        out.mkdir(parents=True, exist_ok=False, mode=0o700)
         created = True
-        signal.signal(signal.SIGTERM, interrupt)
+        for value in old_signals:
+            signal.signal(value, interrupt)
         base = ["--device", args.device, "--app-id", args.app_id, "--host-uuid", args.host_uuid, "--host-app-id", str(args.host_app_id)]
 
         def invoke(action, extra=()):
@@ -136,6 +153,10 @@ def run(args, cli, get_running, running_apps):
         (out / "host-preflight.xml").write_text(host_status(args.host_pid, args.host_port, args.host_uuid))
         tv = tv_status(args.ssh_alias)
         (out / "tv-preflight.json").write_text(json.dumps(tv, indent=2) + "\n")
+        state = state_guard(out, args.ssh_alias, args.device, args.app_id,
+                            lambda device: running_apps(get_running(device)))
+        state.begin()
+        tv = tv_status(args.ssh_alias)
         require_idle_tv(tv)
         since = now()
         journal = ["journalctl"]
@@ -165,20 +186,34 @@ def run(args, cli, get_running, running_apps):
                 break
             time.sleep(min(args.interval, remaining))
         report["phase"] = "complete"
-        return 0
     except KeyboardInterrupt:
         report["phase"] = "interrupted"
         report["error"] = "Interrupted. The launch may have succeeded; inspect and clean up manually."
-        return 130
+        exit_code = 130
     except (OSError, RuntimeError, ValueError, ET.ParseError, subprocess.TimeoutExpired) as exc:
         report["error"] = str(exc)
         print(f"TV test stopped: {exc}", file=sys.stderr)
-        return 2
+        exit_code = 2
     finally:
-        signal.signal(signal.SIGTERM, old_term)
+        for value in old_signals:
+            signal.signal(value, signal.SIG_IGN)
+        if state is not None and state.state is not None:
+            try:
+                state.restore()
+                report["tv_state_restored"] = True
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                report["tv_state_restored"] = False
+                report["state_restoration_error"] = str(exc)
+                report["next_action"] = "Stop only the owned test through Moonlight's normal UI, then run: " + state.next_action(args.device)
+                if exit_code == 0:
+                    exit_code = 2
         if created:
+            report.setdefault("next_action", "Inspect client and host evidence before claiming playback or performance; no merge recommendation follows from collection alone.")
             report["finished_utc"] = now()
             report["launch_attempted"] = launch_attempted
             (out / "run-report.json").write_text(json.dumps(report, indent=2) + "\n")
-            print(json.dumps({"report": str(out / "run-report.json"), "phase": report["phase"], "cleanup": report["cleanup"]}))
+            print(json.dumps({"report": str(out / "run-report.json"), "phase": report["phase"], "cleanup": report["cleanup"], "next_action": report["next_action"]}))
         lock.close()
+        for value, handler in old_signals.items():
+            signal.signal(value, handler)
+    return exit_code
