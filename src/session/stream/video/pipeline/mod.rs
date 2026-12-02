@@ -5,6 +5,7 @@
 
 mod dmabuf;
 mod fence;
+mod filler;
 mod hdr_sei;
 
 use std::os::fd::AsRawFd;
@@ -120,6 +121,8 @@ struct LatencySample {
 	submit: std::time::Duration,
 	consumer_queue: std::time::Duration,
 	encode_wait: std::time::Duration,
+	filler_filter: std::time::Duration,
+	filler_bytes_removed: usize,
 	gpu_encode: Option<std::time::Duration>,
 	bitstream_ready: Option<std::time::Duration>,
 	packetize: std::time::Duration,
@@ -163,6 +166,9 @@ fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) 
 
 	let mut encode_waits: Vec<u64> = samples.iter().map(|s| s.encode_wait.as_micros() as u64).collect();
 	encode_waits.sort_unstable();
+	let mut filler_filters: Vec<u64> = samples.iter().map(|s| s.filler_filter.as_nanos() as u64).collect();
+	filler_filters.sort_unstable();
+	let filler_bytes_removed: usize = samples.iter().map(|s| s.filler_bytes_removed).sum();
 
 	// Pixelforge reports these only when video-queue GPU timestamps are supported.
 	// A missing sample must not be interpreted as zero GPU time.
@@ -212,6 +218,9 @@ fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) 
 		consumer_queue_p50_us = p50(&consumer_queues),
 		consumer_queue_p95_us = p95(&consumer_queues),
 		consumer_queue_p99_us = p99(&consumer_queues),
+		filler_filter_p50_ns = p50(&filler_filters),
+		filler_filter_p95_ns = p95(&filler_filters),
+		filler_bytes_removed,
 		encode_wait_p50_us = p50(&encode_waits),
 		encode_wait_p95_us = p95(&encode_waits),
 		encode_wait_p99_us = p99(&encode_waits),
@@ -310,6 +319,8 @@ async fn run_packet_consumer(
 	let frame_interval_us = 1_000_000 / ctx.fps as u128;
 	let mut epoch = None;
 	let mut next_rtp_ticks = 0u64;
+	let strip_filler = ctx.video_format == VideoFormat::Hevc
+		&& std::env::var("MOONSHINE_EXPERIMENT_STRIP_FILLER").as_deref() == Ok("1");
 
 	// Driven by the message channel: one `Frame` per submitted frame. When the
 	// encoding thread drops its sender, this loop ends after the last frame.
@@ -351,6 +362,14 @@ async fn run_packet_consumer(
 		};
 		let t_packet_ready = std::time::Instant::now();
 		let encode_wait_dur = t_packet_ready.saturating_duration_since(frame_context.submitted_at);
+
+		let (filler_filter_dur, filler_bytes_removed) = if strip_filler {
+			let started = std::time::Instant::now();
+			let removed = filler::remove_hevc_filler(&mut packet.data);
+			(started.elapsed(), removed)
+		} else {
+			(std::time::Duration::ZERO, 0)
+		};
 
 		// Inject HDR metadata into the bitstream on key frames, but only when
 		// encoding as BT.2020+PQ. SDR frames encoded as BT.709 carry no HDR SEI.
@@ -457,6 +476,8 @@ async fn run_packet_consumer(
 			submit: frame_context.submit,
 			consumer_queue: consumer_queue_dur,
 			encode_wait: encode_wait_dur,
+			filler_filter: filler_filter_dur,
+			filler_bytes_removed,
 			gpu_encode,
 			bitstream_ready,
 			packetize: packetize_dur,

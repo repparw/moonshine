@@ -641,4 +641,14 @@ mod tests {
 		expected.extend_from_slice(&data[frame_pos..]);
 		assert_eq!(out, expected);
 	}
+	#[test]
+	fn filler_filter_preserves_injected_hevc_hdr_metadata() {
+		let picture = vec![0, 0, 0, 1, 2, 1, 9, 128];
+		let expected = inject_hdr_metadata(&picture, &test_metadata(), VideoFormat::Hevc);
+		let mut with_filler = expected.clone();
+		with_filler.extend_from_slice(&[0, 0, 1, 76, 1, 255, 128]);
+		assert_eq!(super::super::filler::remove_hevc_filler(&mut with_filler), 7);
+		assert_eq!(with_filler, expected);
+	}
+
 }
