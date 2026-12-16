@@ -1,6 +1,11 @@
 name: Fork TV verification helper tests
 
 on:
+  workflow_call:
+    inputs:
+      candidate:
+        type: string
+        required: true
   pull_request:
     paths:
       - "tools/tv/**"
@@ -18,5 +23,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.candidate }}
+          persist-credentials: false
       - name: Check TV launcher without touching a TV
         run: python3 -m unittest discover -s tools/tv -p 'test_*.py'
