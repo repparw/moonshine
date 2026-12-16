@@ -1,52 +1,24 @@
 ---
 name: verify-moonshine-tv
-description: "Run fork-local, opt-in real Moonlight/webOS TV integration checks for Moonshine, including guarded app launch, host/client evidence collection and cleanup. Use only for TV client and display validation."
+description: "Plan or verify Moonlight playback on a physical webOS TV in the Moonshine fork. Require operator authorization before any device contact."
 ---
 
-# Verify Moonshine to a physical LG/webOS TV
+# Verify playback on webOS
 
-Use only in the `repparw/moonshine` fork and only when the TV's operator has authorized control. This is deliberately separate from the upstream-portable `verify-moonshine` skill: a server-only `moonshine-bench` run cannot prove real-client decode, HDR output or display latency.
+For host-only work use [verify-moonshine](../verify-moonshine/SKILL.md). For a real client, read the [TV prerequisites and commands](../../../tools/tv/README.md). Work from the checkout root. Confirm the installed Moonlight version, device alias, app ID, paired host UUID and advertised host application ID. Keep pairing in the supported UI.
 
-Read [the TV verification README](../../../tools/tv/README.md) and the source for the *installed* Moonlight/webOS version. Never assume its app ID or launch behavior from upstream's development head.
+## Choose the operation
 
-## Launch and doctor
+- **Offline.** Use `python3 tools/tv/verify_tv.py plan` with the documented identifiers to inspect the launch payload. Run `python3 -m unittest discover -s tools/tv -p 'test_*.py'` to exercise the guards without a TV.
+- **Authorized inspection.** Use `doctor` for running apps or `collect` for a listing in the evidence directory. If Moonlight is active, leave it alone.
+- **Authorized playback test.** Reserve the TV with the operator. Follow [the bounded run procedure](../../../tools/tv/README.md#run-a-bounded-observation) with a new, nonexistent output directory. Verify the actual client settings, host PID, journal unit and paired host identity before setting the confirmation flags. Prefer `run` for the state guard and timed samples. Bare `start` only requests a launch.
 
-From the repo root, run `python3 tools/tv/verify_tv.py plan` with the paired host UUID, installed Moonlight app ID, device alias and advertised host application ID. `plan` is offline and shows the command it would run.
+The guard requires an idle TV on Home and a free host. An active screensaver still counts as powered on. Respect refusals. Never infer power state from unreachable SSH, wake the TV, change persistent settings or bypass the guard. After a launch timeout check for an existing session before any retry.
 
-Use `python3 tools/tv/verify_tv.py doctor --device <alias> --app-id <app-id>` to query running apps through `ares-launch`. If Moonlight is already running, do not interrupt it. If TV access is not authorized or any identifier is unknown, stop with a concrete blocker.
+## Inspect evidence and restore state
 
-Only an explicit `start ... --confirm --out <empty-folder>` contacts the TV with a launch request. The helper refuses to start a second Moonlight when the first is listed as running. The CLI response is not proof of a started video stream.
+Exit zero from `run` establishes collection and audio restoration. To verify playback, match timestamped host logs to independent client evidence of sustained decoding and display. Record revision, workload, codec, bitrate, resolution, FPS and drops. For HDR, establish HDR source content and actual client and TV HDR operation. For a performance comparison, alternate matched runs over equivalent intervals. Label missing observations unverified.
 
-## Drive
+Inspect `next_action` in `run-report.json` even on failure. A pending restore may require stopping the owned test first. Preserve the output and any pending state journal. Confirm ownership and use the prescribed `restore-state` command before another run. Never delete a journal to clear a block. The helper leaves the session running. End it through Moonlight's UI only after confirming it still belongs to the test. If ownership is uncertain, leave it untouched.
 
-Pair host and TV once through the supported Moonlight UI; do not programmatically alter credentials. Create a controlled, identifiable Moonshine streaming application if the intended test workload does not already exist.
-
-For each test, name the host SHA, TV's Moonlight version, codec, bitrate, 4K/1440p mode, HDR/SDR state, and actual render source. Start the client with the guarded helper, then observe the actual video stream and run the test for the intended duration. Never infer decode/display success from an app-launch exit code or a server-side frame count.
-
-When diagnosing the 4K60 HDR shortfall, collect Moonshine per-frame latency and the Moonlight on-screen statistics for matching intervals. Compare baseline and candidate with interleaved runs and equivalent workload/settings. Name the resource that limits FPS before claiming a speedup.
-
-## Evidence
-
-Save `tools/tv` helper's `report.json` and `ares-launch.log`; collect the running-app listing via `collect`. Independently capture client streaming statistics and host logs, with timestamps and source commit.
-
-A live HDR pass requires observing actual HDR content and client/TV HDR operation, not merely setting `--hdr` on the host. A real stream must show video decoding and sustained frame delivery; launch success alone is classified **unverified**.
-
-## Cleanup
-
-Use the shared `tools/tv/tv_state.py` guard around authorized verification, not ad hoc mute commands. `run` records the original power, mute, and volume before muting. It restores the original mute state without changing volume and leaves an initially on TV on. An `ACTIVE` Home screensaver is an on-state, not standby. Sleeping, screen-off, or unknown power state is refused; no implicit wake or power-off is implemented. Never equate unreachable SSH with power-off.
-
-If a previous run left a pending state journal, inspect ownership and use the `restore-state` command printed in its `next_action`. Do not start another run or delete the journal to bypass recovery. Hard process kills cannot execute cleanup; the journal must remain recoverable. Restoration is a separate cleanup action, so an unrelated settings or logging failure cannot skip it.
-
-Stop the test from Moonlight's normal UI, only after confirming that the session still belongs to the test. Never use a broad `pkill`, close an unrelated TV app, modify persistent TV settings or power-cycle the TV as part of automated cleanup.
-
-Keep the evidence under `target/tv-verification/` after the app stops. If the app remains in an unknown state, record this and ask for an operator to inspect it instead of forcing termination.
-
-Every handoff report must state what the operator should do with it: finish a named recovery action, review evidence for a specific decision, or take no action. Collection alone never justifies merging a performance change.
-
-## Helper tests and maintenance
-
-```sh
-python3 -m unittest discover -s tools/tv -p 'test_*.py'
-```
-
-These exercise dry-run construction, refusal to interrupt an active app, and the state-preservation guard. Parameterized launch has since been validated on the physical LG C3: real streaming sessions started through this helper and were confirmed with independent host, client and TV evidence. If the installed Moonlight client differs from the source, update the helper and this skill only after proving the observed behavior.
+Hand back the evidence path, what it proves and any remaining cleanup or operator decision.
