@@ -1,0 +1,98 @@
+name: Sync upstream main
+on:
+  schedule:
+    - cron: '11 9 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency: sync-upstream-main
+
+jobs:
+  sync:
+    if: github.repository == 'repparw/moonshine' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      pr: ${{ steps.check.outputs.pr }}
+      candidate: ${{ steps.check.outputs.candidate }}
+      head: ${{ steps.check.outputs.head }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PULLS: repos/${{ github.repository }}/pulls?head=hgaiser:main&base=main&state=open
+    steps:
+      - name: Reuse the live upstream PR
+        id: existing
+        run: |
+          pr=$(gh api "$PULLS" --jq '.[0].number // empty')
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+      - uses: tgymnich/fork-sync@e905b254d56ebb367514cd05fa96bf7516bd2a5a # v2.0.10
+        if: steps.existing.outputs.pr == ''
+        with:
+          head: main
+          base: main
+          auto_merge: false
+          pr_title: Sync hgaiser/moonshine main
+          pr_message: The weekly sync merges this PR after the fork's builds pass. Mark it as a draft to hold it.
+      - name: Pin the proposed merge for read-only CI
+        id: check
+        run: |
+          set -euo pipefail
+          pr=$(gh api "$PULLS" --jq '.[0] | select(.user.login == "github-actions[bot]" and .draft == false) | .number')
+          [[ -n "$pr" ]] || exit 0
+          echo "https://github.com/$GITHUB_REPOSITORY/pull/$pr" >> "$GITHUB_STEP_SUMMARY"
+          git init -q --bare
+          git fetch --no-tags --depth=2 "https://github.com/$GITHUB_REPOSITORY.git" "refs/pull/$pr/merge" || {
+            echo "::error::Cannot fetch the proposed merge. Check PR #$pr for conflicts."
+            exit 1
+          }
+          test "$(git rev-parse FETCH_HEAD^1)" = "$GITHUB_SHA"
+          git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- .github/workflows .github/actions || {
+            echo "::error::Review workflow or action changes in PR #$pr manually."
+            exit 1
+          }
+          {
+            echo "pr=$pr"
+            echo "candidate=$(git rev-parse FETCH_HEAD)"
+            echo "head=$(git rev-parse FETCH_HEAD^2)"
+          } >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: sync
+    if: needs.sync.outputs.candidate != ''
+    uses: ./.github/workflows/ci.yaml
+    with:
+      candidate: ${{ needs.sync.outputs.candidate }}
+
+  tv:
+    needs: sync
+    if: needs.sync.outputs.candidate != ''
+    uses: ./.github/workflows/tv-helper.yaml
+    with:
+      candidate: ${{ needs.sync.outputs.candidate }}
+
+  merge:
+    needs: [sync, ci, tv]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Merge only the tested revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: repos/${{ github.repository }}/pulls/${{ needs.sync.outputs.pr }}
+          HEAD_SHA: ${{ needs.sync.outputs.head }}
+          CANDIDATE: ${{ needs.sync.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          current=$(gh api "$PR" --jq 'select(.state == "open" and .draft == false) | [.base.ref, .base.sha, .head.sha, .merge_commit_sha] | join(" ")')
+          [[ "$current" == "main $GITHUB_SHA $HEAD_SHA $CANDIDATE" ]] || {
+            echo "::error::The PR changed during CI. Leave it for the next sync."
+            exit 1
+          }
+          gh api -X PUT "$PR/merge" -f sha="$HEAD_SHA" -f merge_method=merge --jq '.merged' | grep -qx true
