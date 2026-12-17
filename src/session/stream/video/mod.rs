@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,7 @@ use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::{StartSignal, StartWaiter};
 
+mod adaptive_fec;
 mod gso_socket;
 mod packetizer;
 mod pipeline;
@@ -27,7 +28,27 @@ pub struct VideoStreamConfig {
 	pub port: u16,
 
 	/// What percentage of data packets should be parity packets.
+	///
+	/// When `adaptive_fec` is enabled, this acts as the starting baseline and the
+	/// recovery target restored immediately upon client loss feedback.
 	pub fec_percentage: u8,
+
+	/// Whether to adapt FEC overhead dynamically based on client loss feedback.
+	///
+	/// When enabled, sessions start at `fec_percentage`, step down along a
+	/// bounded ladder toward `min_fec_percentage` during lossless windows, and
+	/// immediately restore `fec_percentage` upon receiving `RequestIdrFrame` or
+	/// `InvalidateReferenceFrames`.
+	#[serde(default = "default_adaptive_fec")]
+	pub adaptive_fec: bool,
+
+	/// Minimum FEC percentage floor when `adaptive_fec` is enabled.
+	///
+	/// Defaults to `0` so lossless LAN streams eliminate parity overhead. Set a
+	/// non-zero floor (for example `5`) if a third-party client requires non-zero
+	/// FEC on every frame.
+	#[serde(default)]
+	pub min_fec_percentage: u8,
 
 	/// Whether to enable video stream encryption (AES-128-GCM).
 	#[serde(default)]
@@ -104,11 +125,17 @@ impl VideoStreamConfig {
 	}
 }
 
+fn default_adaptive_fec() -> bool {
+	true
+}
+
 impl Default for VideoStreamConfig {
 	fn default() -> Self {
 		Self {
 			port: 47998,
 			fec_percentage: 20,
+			adaptive_fec: default_adaptive_fec(),
+			min_fec_percentage: 0,
 			encrypt: false,
 			log_frame_spikes: false,
 			max_packet_size: 0,
@@ -278,6 +305,9 @@ pub(crate) struct VideoStreamHandle {
 	/// Reference frame invalidation requests, carrying the inclusive
 	/// `[first, last]` client frame-index range the client could not decode.
 	invalidate_tx: broadcast::Sender<(u32, u32)>,
+	/// Monotonic count of client loss feedback signals (`RequestIdrFrame` and
+	/// `InvalidateReferenceFrames`) forwarded to the adaptive FEC controller.
+	loss_signals: Arc<AtomicU64>,
 	/// Set by a resume; the packet handler fires the reset on the client's next PING.
 	resume_pending: Arc<AtomicBool>,
 }
@@ -288,18 +318,22 @@ impl VideoStreamHandle {
 		self.start.trigger();
 	}
 
-	/// Request an IDR (key) frame from the encoder.
+	/// Request an IDR (key) frame from the encoder and notify the adaptive FEC
+	/// controller of client loss feedback.
 	pub fn request_idr_frame(&self) {
+		self.loss_signals.fetch_add(1, Ordering::Release);
 		let _ = self.idr_tx.send(());
 	}
 
 	/// Request reference frame invalidation for the inclusive client frame-index
-	/// range `[first, last]` the client reported it could not decode.
+	/// range `[first, last]` the client reported it could not decode, and notify
+	/// the adaptive FEC controller of client loss feedback.
 	///
 	/// The encoder drops the affected references and recovers by predicting from
 	/// a surviving reference where possible, falling back to an IDR only when no
 	/// reference survives — much cheaper than always re-sending a keyframe.
 	pub fn invalidate_reference_frames(&self, first: u32, last: u32) {
+		self.loss_signals.fetch_add(1, Ordering::Release);
 		let _ = self.invalidate_tx.send((first, last));
 	}
 
@@ -399,10 +433,13 @@ impl VideoStream {
 		// Stream-reset broadcast channel (client reconnect/resume).
 		let (reset_tx, _reset_rx) = broadcast::channel(1);
 		let resume_pending = Arc::new(AtomicBool::new(false));
+		let loss_signals = Arc::new(AtomicU64::new(0));
 
-		// Packet channel. Each queued batch holds its frame's in-flight slot, so the
-		// channel never holds more than the in-flight limit.
-		let (packet_tx, packet_rx) = mpsc::channel::<PacketBatch>(MAX_FRAMES_IN_FLIGHT);
+		// Packet channel. Frames may be flushed in multiple GSO-sized chunks,
+		// with the final chunk of each frame carrying its in-flight slot; size
+		// the channel for multiple chunks per in-flight frame so incremental
+		// flushes don't stall on channel capacity.
+		let (packet_tx, packet_rx) = mpsc::channel::<PacketBatch>(MAX_FRAMES_IN_FLIGHT * 16);
 
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
@@ -425,6 +462,7 @@ impl VideoStream {
 			idr_tx.subscribe(),
 			invalidate_tx.subscribe(),
 			reset_tx.subscribe(),
+			loss_signals.clone(),
 			stop.clone(),
 			hdr_metadata_tx,
 			start.waiter(),
@@ -436,6 +474,7 @@ impl VideoStream {
 			start,
 			idr_tx,
 			invalidate_tx,
+			loss_signals,
 			resume_pending,
 		})
 	}
@@ -653,5 +692,43 @@ mod tests {
 	#[test]
 	fn undersized_cap_is_ignored() {
 		assert_eq!(config(50).clamp_packet_size(1392), 1392);
+	}
+
+	#[test]
+	fn adaptive_fec_config_defaults_and_serde() {
+		let cfg = VideoStreamConfig::default();
+		assert_eq!(cfg.fec_percentage, 20);
+		assert!(cfg.adaptive_fec);
+		assert_eq!(cfg.min_fec_percentage, 0);
+
+		let deserialized: VideoStreamConfig = serde_json::from_str("{}").unwrap();
+		assert_eq!(deserialized.fec_percentage, 20);
+		assert!(deserialized.adaptive_fec);
+		assert_eq!(deserialized.min_fec_percentage, 0);
+
+		let custom: VideoStreamConfig =
+			serde_json::from_str(r#"{"adaptive_fec": false, "min_fec_percentage": 5}"#).unwrap();
+		assert!(!custom.adaptive_fec);
+		assert_eq!(custom.min_fec_percentage, 5);
+	}
+
+	#[test]
+	fn handle_forwards_client_loss_signals() {
+		let (idr_tx, _idr_rx) = broadcast::channel(1);
+		let (invalidate_tx, _invalidate_rx) = broadcast::channel(1);
+		let loss_signals = Arc::new(AtomicU64::new(0));
+		let handle = VideoStreamHandle {
+			start: StartSignal::new(),
+			idr_tx,
+			invalidate_tx,
+			loss_signals: loss_signals.clone(),
+			resume_pending: Arc::new(AtomicBool::new(false)),
+		};
+
+		assert_eq!(loss_signals.load(Ordering::Acquire), 0);
+		handle.request_idr_frame();
+		assert_eq!(loss_signals.load(Ordering::Acquire), 1);
+		handle.invalidate_reference_frames(10, 12);
+		assert_eq!(loss_signals.load(Ordering::Acquire), 2);
 	}
 }

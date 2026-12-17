@@ -7,13 +7,13 @@ use super::shard_batch::ShardBatch;
 /// A GSO batch is still one datagram: the kernel rejects anything larger
 /// with EMSGSIZE before segmenting. IPv6 allows 20 more bytes; the IPv4
 /// value is safe for both.
-const MAX_UDP_PAYLOAD: usize = 65507;
+pub(super) const MAX_UDP_PAYLOAD: usize = 65507;
 
 /// Number of shards per GSO send: the kernel's segment-count cap or the
 /// datagram-size cap, whichever binds first. Never zero, even for a shard
 /// larger than a datagram (such a chunk fails at send time and falls back
 /// to per-shard sends, which fail visibly instead of silently).
-fn gso_segments_per_send(max_gso_segments: usize, shard_size: usize) -> usize {
+pub(super) fn gso_segments_per_send(max_gso_segments: usize, shard_size: usize) -> usize {
 	max_gso_segments
 		.min(MAX_UDP_PAYLOAD.checked_div(shard_size).unwrap_or(0))
 		.max(1)
