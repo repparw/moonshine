@@ -147,16 +147,16 @@ impl UdpGsoSocket {
 				segment_size: Some(shard_size),
 				src_ip: None,
 			};
-			let result = loop {
-				match self.udp_state.try_send(UdpSockRef::from(&self.socket), &transmit) {
-					// A frame burst can outrun the socket buffer; wait for it to
-					// drain and resend the same chunk instead of degrading.
-					Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-						self.socket.writable().await.ok();
-					},
-					other => break other,
-				}
-			};
+			// Use Tokio's readiness-aware raw-I/O wrapper: a GSO send can
+			// return WouldBlock when the socket buffer is full, and async_io
+			// clears stale writable readiness before waiting again. Simply
+			// awaiting writable() after a raw try_send would spin on that flag.
+			let result = self
+				.socket
+				.async_io(tokio::io::Interest::WRITABLE, || {
+					self.udp_state.try_send(UdpSockRef::from(&self.socket), &transmit)
+				})
+				.await;
 			if let Err(e) = result {
 				failed_chunks += 1;
 				tracing::debug!("GSO send failed ({e}), falling back to per-shard sends for this chunk");
@@ -228,6 +228,70 @@ mod tests {
 		// A shard that cannot fit a datagram at all still yields 1, not 0.
 		assert_eq!(gso_segments_per_send(64, MAX_UDP_PAYLOAD + 1), 1);
 		assert_eq!(gso_segments_per_send(64, 0), 1);
+	}
+
+	#[tokio::test]
+	async fn async_io_clears_writable_readiness_under_backpressure() {
+		// Linux loopback UDP uses the `noqueue` qdisc and never returns
+		// WouldBlock, so exercise the same raw-send + async_io pattern on a
+		// paced UnixDatagram pair where a full send buffer returns WouldBlock.
+		const PACKET_COUNT: usize = 64;
+		const PACKET_SIZE: usize = 2048;
+
+		let (tx, rx) = tokio::net::UnixDatagram::pair().unwrap();
+		socket2::SockRef::from(&tx).set_send_buffer_size(4096).unwrap();
+
+		let rx = rx.into_std().unwrap();
+		rx.set_nonblocking(false).unwrap();
+
+		let reader = std::thread::spawn(move || {
+			// Let the sender fill the buffer and hit WouldBlock before draining.
+			std::thread::sleep(std::time::Duration::from_millis(5));
+			let mut buf = vec![0u8; PACKET_SIZE];
+			for expected in 0..PACKET_COUNT {
+				let len = rx.recv(&mut buf).unwrap();
+				assert_eq!(len, PACKET_SIZE);
+				let seq = u32::from_le_bytes(buf[..4].try_into().unwrap());
+				assert_eq!(seq, expected as u32);
+				if expected % 8 == 7 {
+					std::thread::sleep(std::time::Duration::from_millis(2));
+				}
+			}
+		});
+
+		let mut attempts = 0usize;
+		let mut would_blocks = 0usize;
+		let mut payload = vec![0u8; PACKET_SIZE];
+		for seq in 0..PACKET_COUNT {
+			payload[..4].copy_from_slice(&(seq as u32).to_le_bytes());
+			let sent = tx
+				.async_io(tokio::io::Interest::WRITABLE, || {
+					attempts += 1;
+					// Perform a raw send syscall bypassing Tokio's readiness
+					// tracking, matching quinn_udp::UdpSocketState::try_send.
+					match socket2::SockRef::from(&tx).send(&payload) {
+						Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+							would_blocks += 1;
+							Err(e)
+						},
+						other => other,
+					}
+				})
+				.await
+				.unwrap();
+			assert_eq!(sent, PACKET_SIZE);
+		}
+
+		reader.join().unwrap();
+
+		assert!(would_blocks > 0, "expected backpressure to trigger WouldBlock");
+		assert_eq!(attempts, PACKET_COUNT + would_blocks);
+		// With stale readiness cleared on WouldBlock, retries stay proportional
+		// to packet count instead of busy-spinning thousands of times.
+		assert!(
+			would_blocks <= PACKET_COUNT * 4,
+			"expected bounded WouldBlock retries, got {would_blocks} for {PACKET_COUNT} packets"
+		);
 	}
 
 	#[test]
