@@ -537,4 +537,64 @@ mod tests {
 			}
 		}
 	}
+
+	#[test]
+	fn four_k_60_150_mbps_fits_in_single_fec_block_at_default_fec() {
+		let default_fec = crate::session::stream::video::VideoStreamConfig::default().fec_percentage;
+		assert_eq!(default_fec, 10);
+
+		// 150 Mbps / 8 / 60 fps = 312,500 bytes encoded payload.
+		let encoded: Vec<u8> = (0..312_500usize).map(|i| (i % 251) as u8).collect();
+		let mut seq = 1;
+		let batch = packetizer()
+			.packetize(&encoded, false, 1392, 2, default_fec, 1, &mut seq, 1500, 0)
+			.unwrap();
+
+		let blks = blocks(&batch);
+		assert_eq!(blks.len(), 1, "4K60 150 Mbps frame must fit in a single FEC block");
+		assert_eq!(batch.shard_count(), 251);
+		assert_eq!(seq, 252);
+
+		let (data, parity) = counts(blks[0][0]);
+		assert_eq!(data, 228);
+		assert_eq!(parity, 23);
+		assert_eq!(blks[0].len(), 251);
+
+		// Verify all 228 data shards precede the 23 parity shards in block 0.
+		for (idx, packet) in blks[0].iter().enumerate() {
+			let multi_fec_blocks = packet[27];
+			assert_eq!(multi_fec_blocks, 0, "single block must have current=0, last=0");
+			let fec_info = u32::from_le_bytes(packet[28..32].try_into().unwrap()) as usize;
+			let shard_idx = (fec_info >> 12) & 0x3ff;
+			assert_eq!(shard_idx, idx);
+		}
+	}
+
+	#[test]
+	fn encrypted_four_k_60_150_mbps_single_fec_block() {
+		let (_, keys) = tokio::sync::watch::channel(crate::session::SessionKeyData {
+			remote_input_key: vec![0x42; 16],
+			remote_input_key_id: 1,
+		});
+		let mut p = Packetizer::new(true, keys);
+		let default_fec = crate::session::stream::video::VideoStreamConfig::default().fec_percentage;
+		let encoded = vec![0xABu8; 312_500];
+		let mut seq = 1;
+		let batch = p
+			.packetize(&encoded, false, 1392, 2, default_fec, 7, &mut seq, 1500, 0)
+			.unwrap();
+
+		assert_eq!(batch.shard_count(), 251);
+		assert_eq!(
+			batch.shard_size(),
+			ENC_PREFIX_SIZE + PAYLOAD_OFFSET + (1392 - NV_VIDEO_PACKET_SIZE)
+		);
+		assert_eq!(seq, 252);
+		for (i, shard) in batch.as_bytes().chunks_exact(batch.shard_size()).enumerate() {
+			// Encryption prefix: iv(12) + frameNumber(4) + tag(16)
+			assert_eq!(u64::from_le_bytes(shard[0..8].try_into().unwrap()), i as u64);
+			assert_eq!(shard[11], b'V');
+			assert_eq!(u32::from_le_bytes(shard[12..16].try_into().unwrap()), 7);
+		}
+	}
 }

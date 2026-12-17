@@ -27,6 +27,12 @@ pub struct VideoStreamConfig {
 	pub port: u16,
 
 	/// What percentage of data packets should be parity packets.
+	///
+	/// Defaults to 10% for wired LAN streaming, which raises the single-block
+	/// capacity to 231 data shards (`MAX_SHARDS = 255`) so 4K60 150 Mbps frames
+	/// (228 data shards at `packetSize = 1392`) fit in one FEC block without
+	/// mid-frame parity bursts. Increase this (for example to 20) on lossy
+	/// networks or Wi-Fi.
 	pub fec_percentage: u8,
 
 	/// Whether to enable video stream encryption (AES-128-GCM).
@@ -108,7 +114,7 @@ impl Default for VideoStreamConfig {
 	fn default() -> Self {
 		Self {
 			port: 47998,
-			fec_percentage: 20,
+			fec_percentage: 10,
 			encrypt: false,
 			log_frame_spikes: false,
 			max_packet_size: 0,
@@ -653,5 +659,14 @@ mod tests {
 	#[test]
 	fn undersized_cap_is_ignored() {
 		assert_eq!(config(50).clamp_packet_size(1392), 1392);
+	}
+
+	#[test]
+	fn default_fec_percentage_is_ten_and_configurable() {
+		let default_cfg = VideoStreamConfig::default();
+		assert_eq!(default_cfg.fec_percentage, 10);
+
+		let custom_cfg: VideoStreamConfig = toml::from_str("fec_percentage = 20").unwrap();
+		assert_eq!(custom_cfg.fec_percentage, 20);
 	}
 }
