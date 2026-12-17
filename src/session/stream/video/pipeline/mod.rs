@@ -9,8 +9,7 @@ mod hdr_sei;
 
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ash::vk;
 use async_shutdown::ShutdownManager;
@@ -23,10 +22,11 @@ use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeSta
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
 
-use crate::session::stream::video::packetizer::Packetizer;
-use crate::session::stream::video::shard_batch::ShardBatch;
+use crate::session::stream::video::gso_socket::UdpGsoSocket;
+use crate::session::stream::video::packetizer::{Packetizer, ShardSink};
 use crate::session::stream::video::{
-	FrameStats, VideoChromaSampling, VideoDynamicRange, VideoFormat, VideoStreamConfig, VideoStreamContext,
+	ClientEndpoint, FrameStats, VideoChromaSampling, VideoDynamicRange, VideoFormat, VideoStreamConfig,
+	VideoStreamContext,
 };
 
 pub(crate) use dmabuf::KcmpProbe;
@@ -37,8 +37,8 @@ use pixelforge::{
 	PixelForgeError, RateControl, RgbFormat, RgbSource, Source, StreamColor, VideoContext, VideoContextBuilder,
 };
 
-/// Maximum number of frames in flight (submitted to the encoder but not yet
-/// taken by the network sender) before we start dropping new captures.
+/// Maximum number of frames in flight (submitted to the encoder and not yet
+/// finished streaming over UDP) before we start dropping new captures.
 ///
 /// This is the pipeline's backpressure policy, chosen for low latency: rather
 /// than block the encoding thread and let already-captured frames queue up
@@ -50,11 +50,11 @@ use pixelforge::{
 /// next IDR. Sized just above pixelforge's encode pipeline depth (2) to keep the
 /// GPU fed plus one slot of slack, bounding added latency to ~3 frames.
 ///
-/// This bounds queueing inside the application only. A frame leaves the count
-/// when the sender takes it, before it is written to the socket, so data the
-/// socket and the kernel below it still hold isn't counted here; the socket's
-/// share is bounded by its send buffer (see `VideoStreamConfig::send_buffer_size`).
-pub(super) const MAX_FRAMES_IN_FLIGHT: usize = 3;
+/// Each frame's [`InFlightGuard`] stays held until its final UDP GSO send
+/// finishes (or until a reset or shutdown cancels the frame). Data already
+/// accepted into the kernel's socket buffer is bounded by
+/// `VideoStreamConfig::send_buffer_size`.
+const MAX_FRAMES_IN_FLIGHT: usize = 3;
 
 /// Map a DRM fourcc format code to the corresponding pixelforge RgbFormat
 /// and Vulkan import format.
@@ -274,50 +274,10 @@ enum ConsumerMessage {
 }
 
 /// Decrements the in-flight frame counter when dropped: on an early `continue`
-/// in the consumer loop, or when the network sender takes the frame's
-/// [`PacketBatch`]. This is what tells the encoding thread a slot has freed up
-/// so it can stop dropping new captures.
+/// or `break` in the consumer loop, or once the frame's final UDP GSO send
+/// completes. This is what tells the encoding thread a slot has freed up so it
+/// can stop dropping new captures.
 struct InFlightGuard(Arc<AtomicUsize>);
-
-/// A packetized frame on its way to the network sender.
-///
-/// The batch holds its frame's in-flight slot while it waits in the send queue,
-/// so a sender that stops draining (a stalled socket) fills the slots and the
-/// encoding thread drops new captures instead of frames queueing up behind the
-/// socket. The sender releases the slot as it takes the batch with
-/// [`PacketBatch::into_parts`], before writing it to the socket, so the send
-/// itself (e.g. waiting for a large keyframe to fit in the socket buffer) and
-/// the data still queued in the socket afterwards don't count against the
-/// limit.
-pub(super) struct PacketBatch {
-	epoch: u32,
-	shards: ShardBatch,
-	in_flight: InFlightGuard,
-}
-
-impl PacketBatch {
-	/// Release the frame's in-flight slot and return the reset epoch the frame
-	/// was packetized in (see [`ConsumerMessage::ResetCounters`]) and its shards.
-	///
-	/// The slot is released here, when the sender dequeues the batch, not when
-	/// its shards are sent or leave the host.
-	pub(super) fn into_parts(self) -> (u32, ShardBatch) {
-		drop(self.in_flight);
-		(self.epoch, self.shards)
-	}
-
-	/// An empty batch holding a new in-flight slot, as the encoding thread and
-	/// the consumer would produce it.
-	#[cfg(test)]
-	pub(super) fn holding_slot(in_flight: &Arc<AtomicUsize>) -> Self {
-		in_flight.fetch_add(1, Ordering::Relaxed);
-		Self {
-			epoch: 0,
-			shards: ShardBatch::empty(),
-			in_flight: InFlightGuard(in_flight.clone()),
-		}
-	}
-}
 
 impl Drop for InFlightGuard {
 	fn drop(&mut self) {
@@ -325,9 +285,92 @@ impl Drop for InFlightGuard {
 	}
 }
 
-/// Packet consumer thread: for each submitted frame, awaits its
+/// Marks `sending_to_socket` true while the consumer is actively streaming a
+/// frame over UDP, resetting it on drop so backpressure warnings can tell a
+/// stalled network send from a slow GPU encode.
+struct SendingGuard<'a>(&'a AtomicBool);
+
+impl<'a> SendingGuard<'a> {
+	fn enter(flag: &'a AtomicBool) -> Self {
+		flag.store(true, Ordering::Relaxed);
+		Self(flag)
+	}
+}
+
+impl Drop for SendingGuard<'_> {
+	fn drop(&mut self) {
+		self.0.store(false, Ordering::Relaxed);
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SinkCancelReason {
+	Reset,
+	Shutdown,
+}
+
+/// Streams each block's data and parity shard slices directly over UDP GSO to
+/// the active client address while honoring `reset_epoch` and shutdown
+/// cancellation.
+struct UdpShardSink<'a> {
+	socket: &'a UdpGsoSocket,
+	client_rx: &'a watch::Receiver<ClientEndpoint>,
+	stop_session_manager: &'a ShutdownManager<SessionShutdownReason>,
+	frame_epoch: u32,
+	last_send_warn: &'a mut Option<std::time::Instant>,
+	send_dur: std::time::Duration,
+	cancel_reason: Option<SinkCancelReason>,
+}
+
+impl ShardSink for UdpShardSink<'_> {
+	async fn send_shards(&mut self, bytes: &[u8], shard_size: usize) -> Result<(), ()> {
+		if self.stop_session_manager.is_shutdown_triggered() {
+			self.cancel_reason = Some(SinkCancelReason::Shutdown);
+			return Err(());
+		}
+		let endpoint = *self.client_rx.borrow();
+		// Frames from before a resume's reset would reach the new client with
+		// old frame numbers, making it drop the reset frames as stale.
+		if self.frame_epoch < endpoint.reset_epoch {
+			self.cancel_reason = Some(SinkCancelReason::Reset);
+			return Err(());
+		}
+		let Some(addr) = endpoint.addr else {
+			return Ok(());
+		};
+
+		// Sends are wrapped in wrap_cancel so a socket that stops draining
+		// cannot block session shutdown.
+		let t_send = std::time::Instant::now();
+		let result = self
+			.stop_session_manager
+			.wrap_cancel(self.socket.send_slice(bytes, shard_size, addr))
+			.await;
+		self.send_dur += t_send.elapsed();
+
+		match result {
+			Ok(failed_chunks) => {
+				if failed_chunks > 0
+					&& self
+						.last_send_warn
+						.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
+				{
+					tracing::warn!("GSO send failed for {failed_chunks} chunk(s), sent per-shard instead");
+					*self.last_send_warn = Some(std::time::Instant::now());
+				}
+				Ok(())
+			},
+			Err(_) => {
+				self.cancel_reason = Some(SinkCancelReason::Shutdown);
+				Err(())
+			},
+		}
+	}
+}
+
+/// Packet consumer task: for each submitted frame, awaits its
 /// [`EncodeFuture`] to get the encoded packet, injects HDR SEI if needed,
-/// packetizes and sends it over the network channel, and emits latency stats.
+/// streams data-first FEC blocks directly over UDP GSO, and emits latency stats.
 ///
 /// Running this off the encoding thread is what realizes the latency win of the
 /// asynchronous encoder: a packet is resolved by pixelforge's readback thread at
@@ -335,16 +378,19 @@ impl Drop for InFlightGuard {
 /// the encoding thread's next loop iteration. Pairing is implicit — each message
 /// carries both the context and the future for the same frame.
 ///
-/// `in_flight` counts frames submitted but not yet taken by the network sender;
-/// each frame's [`InFlightGuard`] decrements it when the sender takes the frame
-/// (or when the frame is dropped here), which is the signal the encoding
-/// thread's drop-to-catch-up gate reads.
+/// `in_flight` counts frames submitted and not yet finished streaming over UDP;
+/// each frame's [`InFlightGuard`] stays held until the final GSO send finishes
+/// (or until a reset or shutdown cancels the frame), which is the signal the
+/// encoding thread's drop-to-catch-up gate reads.
 #[allow(clippy::too_many_arguments)]
 async fn run_packet_consumer(
 	mut ctx_rx: mpsc::Receiver<ConsumerMessage>,
-	packet_tx: mpsc::Sender<PacketBatch>,
+	socket: Arc<UdpGsoSocket>,
+	client_rx: watch::Receiver<ClientEndpoint>,
+	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	stats_tx: broadcast::Sender<FrameStats>,
 	in_flight: Arc<AtomicUsize>,
+	sending_to_socket: Arc<AtomicBool>,
 	idr_tx: broadcast::Sender<()>,
 	mut packetizer: Packetizer,
 	ctx: VideoStreamContext,
@@ -358,6 +404,8 @@ async fn run_packet_consumer(
 	let frame_interval_us = 1_000_000 / ctx.fps as u128;
 	let mut epoch = None;
 	let mut next_rtp_ticks = 0u64;
+	// Rate-limits the GSO-fallback warning.
+	let mut last_send_warn: Option<std::time::Instant> = None;
 
 	// Driven by the message channel: one `Frame` per submitted frame. When the
 	// encoding thread drops its sender, this loop ends after the last frame.
@@ -372,9 +420,8 @@ async fn run_packet_consumer(
 			ConsumerMessage::Frame(frame_context, future) => (frame_context, future),
 		};
 
-		// This frame is in flight until the network sender takes its batch: the
-		// slot travels with the batch below, and the early `continue`s release it
-		// here.
+		// This frame stays in flight until its final GSO send finishes (or until
+		// reset, shutdown, or an error cancels it).
 		let in_flight_slot = InFlightGuard(in_flight.clone());
 
 		let t_wait_started = std::time::Instant::now();
@@ -435,47 +482,64 @@ async fn run_packet_consumer(
 		let processing_latency = t_start.duration_since(frame_context.created_at);
 		let latency_100us = (processing_latency.as_micros() / 100).min(u16::MAX as u128) as u16;
 
-		let shards = match packetizer.packetize(
-			&packet.data,
-			is_key_frame,
-			ctx.packet_size,
-			ctx.minimum_fec_packets,
-			config.fec_percentage,
-			frame_number,
-			&mut sequence_number,
-			rtp_timestamp,
-			latency_100us,
-		) {
-			Ok(shards) => shards,
-			// Drop just this frame rather than tearing down the session: the
-			// client sees a gap (the frame number was already consumed) and
-			// requests an IDR, which recovers the stream.
-			Err(()) => {
-				tracing::warn!("Failed to packetize encoded frame");
-				continue;
-			},
-		};
-
-		let t_packetized = std::time::Instant::now();
-
-		// A closed packet channel means the network sender is gone, i.e. the
-		// session is already tearing down. Stop the consumer; the encoding thread
-		// then sees its `frame_ctx_tx` fail and exits too, which drops the
-		// video-pipeline shutdown token and tears the session down.
-		let batch = PacketBatch {
-			epoch: reset_epoch,
-			shards,
-			in_flight: in_flight_slot,
-		};
-		if packet_tx.send(batch).await.is_err() {
-			tracing::debug!("Couldn't send packet batch, video packet channel closed.");
+		if stop_session_manager.is_shutdown_triggered() {
 			break;
 		}
+		let endpoint = *client_rx.borrow();
+		if reset_epoch < endpoint.reset_epoch || endpoint.addr.is_none() {
+			continue;
+		}
+
+		let _sending = SendingGuard::enter(&sending_to_socket);
+		let mut sink = UdpShardSink {
+			socket: &socket,
+			client_rx: &client_rx,
+			stop_session_manager: &stop_session_manager,
+			frame_epoch: reset_epoch,
+			last_send_warn: &mut last_send_warn,
+			send_dur: std::time::Duration::ZERO,
+			cancel_reason: None,
+		};
+
+		let stream_result = packetizer
+			.packetize_streaming(
+				&packet.data,
+				is_key_frame,
+				ctx.packet_size,
+				ctx.minimum_fec_packets,
+				config.fec_percentage,
+				frame_number,
+				&mut sequence_number,
+				rtp_timestamp,
+				latency_100us,
+				&mut sink,
+			)
+			.await;
+		drop(_sending);
+
+		let send_dur = sink.send_dur;
+		match stream_result {
+			Ok(()) => {},
+			Err(()) => match sink.cancel_reason {
+				Some(SinkCancelReason::Shutdown) => break,
+				Some(SinkCancelReason::Reset) => continue,
+				None => {
+					// Drop just this frame rather than tearing down the session: the
+					// client sees a gap (the frame number was already consumed) and
+					// requests an IDR, which recovers the stream.
+					tracing::warn!("Failed to packetize encoded frame");
+					continue;
+				},
+			},
+		}
+
+		// Final GSO send for this frame has finished; release the in-flight slot.
+		drop(in_flight_slot);
 
 		let t_sent = std::time::Instant::now();
 
-		let packetize_dur = t_packetized - t_start;
-		let send_dur = t_sent - t_packetized;
+		let stream_dur = t_sent.saturating_duration_since(t_start);
+		let packetize_dur = stream_dur.saturating_sub(send_dur);
 		let total = t_sent.duration_since(frame_context.created_at);
 
 		// Warn on spike frames (total > frame interval) so they stand out.
@@ -546,7 +610,8 @@ impl VideoPipeline {
 		config: VideoStreamConfig,
 		context: VideoStreamContext,
 		keys_rx: SessionKeysReceiver,
-		packet_tx: mpsc::Sender<PacketBatch>,
+		socket: Arc<UdpGsoSocket>,
+		client_rx: watch::Receiver<ClientEndpoint>,
 		idr_tx: broadcast::Sender<()>,
 		idr_frame_request_rx: broadcast::Receiver<()>,
 		invalidate_request_rx: broadcast::Receiver<(u32, u32)>,
@@ -575,7 +640,8 @@ impl VideoPipeline {
 				inner.run(
 					runtime,
 					frames,
-					packet_tx,
+					socket,
+					client_rx,
 					idr_tx,
 					idr_frame_request_rx,
 					invalidate_request_rx,
@@ -604,7 +670,8 @@ impl VideoPipelineInner {
 		self,
 		runtime: tokio::runtime::Handle,
 		frames: CompositorFrames,
-		packet_tx: mpsc::Sender<PacketBatch>,
+		socket: Arc<UdpGsoSocket>,
+		client_rx: watch::Receiver<ClientEndpoint>,
 		idr_tx: broadcast::Sender<()>,
 		idr_frame_request_rx: broadcast::Receiver<()>,
 		invalidate_request_rx: broadcast::Receiver<(u32, u32)>,
@@ -646,7 +713,8 @@ impl VideoPipelineInner {
 			frames,
 			context,
 			encoder,
-			packet_tx,
+			socket,
+			client_rx,
 			idr_tx,
 			idr_frame_request_rx,
 			invalidate_request_rx,
@@ -737,7 +805,8 @@ impl VideoPipelineInner {
 		frames: CompositorFrames,
 		context: VideoContext,
 		mut encoder: Encoder,
-		packet_tx: mpsc::Sender<PacketBatch>,
+		socket: Arc<UdpGsoSocket>,
+		client_rx: watch::Receiver<ClientEndpoint>,
 		idr_tx: broadcast::Sender<()>,
 		mut idr_frame_request_rx: broadcast::Receiver<()>,
 		mut invalidate_request_rx: broadcast::Receiver<(u32, u32)>,
@@ -758,37 +827,40 @@ impl VideoPipelineInner {
 
 		// The encoder is asynchronous: each `submit()` returns a future that
 		// resolves with that frame's packet once the GPU finishes. We hand each
-		// future, together with its per-frame context, to a dedicated consumer
-		// thread (in submission order via `frame_ctx_tx`) which awaits it and
-		// packetizes/sends — so packets go out as soon as the GPU finishes,
-		// independent of this loop's cadence.
+		// future, together with its per-frame context, to the async consumer task
+		// (in submission order via `frame_ctx_tx`) which awaits it and streams
+		// data-first FEC blocks directly over UDP GSO — so packets go out as soon
+		// as the GPU finishes, independent of this loop's cadence.
 		//
-		// `in_flight` counts frames submitted but not yet taken by the network
-		// sender. The encoding thread reads it to decide when to drop new captures
-		// (see `MAX_FRAMES_IN_FLIGHT`); a frame's slot is released when the sender
-		// takes its batch, or when the consumer drops it. The channel
+		// `in_flight` counts frames submitted and not yet finished streaming over
+		// UDP. The encoding thread reads it to decide when to drop new captures
+		// (see `MAX_FRAMES_IN_FLIGHT`); a frame's slot is released when its final
+		// GSO send finishes, or when reset/shutdown/error cancels it. The channel
 		// is sized just above that gate so it never actually blocks the producer —
 		// admission is governed by the drop gate, not by the channel filling.
 		let in_flight = Arc::new(AtomicUsize::new(0));
+		let sending_to_socket = Arc::new(AtomicBool::new(false));
 		let (frame_ctx_tx, frame_ctx_rx) = mpsc::channel::<ConsumerMessage>(MAX_FRAMES_IN_FLIGHT + 2);
-		// Lets the drop warning tell a backed-up send queue (network) from frames
-		// still encoding (GPU). Weak, so it doesn't keep the channel open.
-		let send_queue = packet_tx.downgrade();
 		let consumer = {
 			let ctx = self.context.clone();
 			let config = self.config.clone();
 			let in_flight = in_flight.clone();
+			let sending_to_socket = sending_to_socket.clone();
+			let stop_session_manager = stop_session_manager.clone();
 			// The packetize/send half is pure async work (await the encode future,
-			// packetize, send) with no blocking GPU calls, so it runs as a task on
-			// moonshine's main runtime — a green thread multiplexed with the rest of
-			// the session — rather than its own OS thread. Only this capture/encode
-			// loop needs a real thread, as it blocks on the frame channel and the
-			// Vulkan submit path.
+			// packetize, stream over UDP GSO) with no blocking GPU calls, so it
+			// runs as a task on moonshine's main runtime — a green thread
+			// multiplexed with the rest of the session — rather than its own OS
+			// thread. Only this capture/encode loop needs a real thread, as it
+			// blocks on the frame channel and the Vulkan submit path.
 			runtime.spawn(run_packet_consumer(
 				frame_ctx_rx,
-				packet_tx,
+				socket,
+				client_rx,
+				stop_session_manager,
 				stats_tx,
 				in_flight,
+				sending_to_socket,
 				idr_tx.clone(),
 				packetizer,
 				ctx,
@@ -962,12 +1034,8 @@ impl VideoPipelineInner {
 				// gated — the client needs that keyframe.
 				if in_flight.load(Ordering::Relaxed) >= MAX_FRAMES_IN_FLIGHT {
 					if last_drop_warn.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
-						// Batches waiting for the sender hold slots only until it takes them,
-						// so any queued batch means the socket isn't draining.
-						let queued = send_queue.upgrade().map_or(0, |tx| tx.max_capacity() - tx.capacity());
-						if queued > 0 {
+						if sending_to_socket.load(Ordering::Relaxed) {
 							tracing::warn!(
-								queued,
 								"Video send backpressure: the network isn't keeping up; dropping \
 								 captured frames before encode to stay realtime."
 							);
@@ -1248,5 +1316,141 @@ mod tests {
 		let (fmt, vk) = drm_fourcc_to_input(0xDEADBEEF);
 		assert_eq!(fmt, RgbFormat::BGRx);
 		assert_eq!(vk, vk::Format::B8G8R8A8_UNORM);
+	}
+
+	#[tokio::test]
+	async fn udp_shard_sink_cancels_on_reset_epoch() {
+		use super::{ClientEndpoint, ShardSink, SinkCancelReason, UdpGsoSocket, UdpShardSink};
+		use crate::session::manager::SessionShutdownReason;
+		use async_shutdown::ShutdownManager;
+		use tokio::sync::watch;
+
+		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let (client_tx, client_rx) = watch::channel(ClientEndpoint {
+			addr: Some(receiver.local_addr().unwrap()),
+			reset_epoch: 1,
+		});
+		let stop = ShutdownManager::<SessionShutdownReason>::new();
+		let mut last_send_warn = None;
+		let mut sink = UdpShardSink {
+			socket: &socket,
+			client_rx: &client_rx,
+			stop_session_manager: &stop,
+			frame_epoch: 0,
+			last_send_warn: &mut last_send_warn,
+			send_dur: std::time::Duration::ZERO,
+			cancel_reason: None,
+		};
+
+		let result = sink.send_shards(&[0u8; 64], 64).await;
+		assert!(result.is_err());
+		assert_eq!(sink.cancel_reason, Some(SinkCancelReason::Reset));
+		drop(client_tx);
+	}
+
+	#[tokio::test]
+	async fn udp_shard_sink_cancels_on_shutdown() {
+		use super::{ClientEndpoint, ShardSink, SinkCancelReason, UdpGsoSocket, UdpShardSink};
+		use crate::session::manager::SessionShutdownReason;
+		use async_shutdown::ShutdownManager;
+		use tokio::sync::watch;
+
+		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let (_client_tx, client_rx) = watch::channel(ClientEndpoint {
+			addr: Some(receiver.local_addr().unwrap()),
+			reset_epoch: 0,
+		});
+		let stop = ShutdownManager::<SessionShutdownReason>::new();
+		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
+		let mut last_send_warn = None;
+		let mut sink = UdpShardSink {
+			socket: &socket,
+			client_rx: &client_rx,
+			stop_session_manager: &stop,
+			frame_epoch: 0,
+			last_send_warn: &mut last_send_warn,
+			send_dur: std::time::Duration::ZERO,
+			cancel_reason: None,
+		};
+
+		let result = sink.send_shards(&[0u8; 64], 64).await;
+		assert!(result.is_err());
+		assert_eq!(sink.cancel_reason, Some(SinkCancelReason::Shutdown));
+	}
+
+	#[tokio::test]
+	async fn in_flight_guard_held_until_final_streaming_send_completes() {
+		use super::{InFlightGuard, Packetizer, ShardSink};
+		use std::sync::Arc;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use tokio::sync::Notify;
+
+		struct GatedSink {
+			in_flight: Arc<AtomicUsize>,
+			send_calls: usize,
+			gate: Arc<Notify>,
+			entered_last: Arc<Notify>,
+		}
+
+		impl ShardSink for GatedSink {
+			async fn send_shards(&mut self, _bytes: &[u8], _shard_size: usize) -> Result<(), ()> {
+				self.send_calls += 1;
+				// InFlightGuard must still be held during every send_shards call.
+				assert_eq!(self.in_flight.load(Ordering::Relaxed), 1);
+				if self.send_calls == 2 {
+					self.entered_last.notify_one();
+					self.gate.notified().await;
+					assert_eq!(self.in_flight.load(Ordering::Relaxed), 1);
+				}
+				Ok(())
+			}
+		}
+
+		let (_, keys_rx) = tokio::sync::watch::channel(crate::session::SessionKeyData {
+			remote_input_key: vec![0x42; 16],
+			remote_input_key_id: 1,
+		});
+		let mut packetizer = Packetizer::new(false, keys_rx);
+		let in_flight = Arc::new(AtomicUsize::new(1));
+		let gate = Arc::new(Notify::new());
+		let entered_last = Arc::new(Notify::new());
+
+		let task = tokio::spawn({
+			let in_flight = in_flight.clone();
+			let gate = gate.clone();
+			let entered_last = entered_last.clone();
+			async move {
+				let guard = InFlightGuard(in_flight.clone());
+				let mut sink = GatedSink {
+					in_flight,
+					send_calls: 0,
+					gate,
+					entered_last,
+				};
+				let payload = vec![0xAB; 4096];
+				let mut seq = 1u32;
+				packetizer
+					.packetize_streaming(&payload, false, 1392, 2, 20, 1, &mut seq, 0, 0, &mut sink)
+					.await
+					.unwrap();
+				assert_eq!(sink.send_calls, 2); // data + parity
+				drop(guard);
+			}
+		});
+
+		tokio::time::timeout(std::time::Duration::from_secs(1), entered_last.notified())
+			.await
+			.unwrap();
+		// While blocked on the final parity send, the slot is still held.
+		assert_eq!(in_flight.load(Ordering::Relaxed), 1);
+
+		gate.notify_one();
+		tokio::time::timeout(std::time::Duration::from_secs(1), task)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(in_flight.load(Ordering::Relaxed), 0);
 	}
 }

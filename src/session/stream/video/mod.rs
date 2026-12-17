@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, watch};
 
 use crate::session::SessionKeysReceiver;
 use crate::session::compositor::CompositorFrames;
@@ -17,7 +17,15 @@ mod pipeline;
 mod shard_batch;
 use gso_socket::UdpGsoSocket;
 pub(crate) use pipeline::KcmpProbe;
-use pipeline::{MAX_FRAMES_IN_FLIGHT, PacketBatch, VideoPipeline};
+use pipeline::VideoPipeline;
+
+/// Active client UDP address and stream reset epoch published by the PING
+/// listener and read by the streaming packet consumer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ClientEndpoint {
+	pub addr: Option<std::net::SocketAddr>,
+	pub reset_epoch: u32,
+}
 
 /// Configuration for the video stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -400,14 +408,15 @@ impl VideoStream {
 		let (reset_tx, _reset_rx) = broadcast::channel(1);
 		let resume_pending = Arc::new(AtomicBool::new(false));
 
-		// Packet channel. Each queued batch holds its frame's in-flight slot, so the
-		// channel never holds more than the in-flight limit.
-		let (packet_tx, packet_rx) = mpsc::channel::<PacketBatch>(MAX_FRAMES_IN_FLIGHT);
+		// Share the UDP socket between the PING listener and the streaming
+		// packet consumer, publishing the active client address and reset epoch.
+		let socket = Arc::new(socket);
+		let (client_tx, client_rx) = watch::channel(ClientEndpoint::default());
 
-		// Spawn packet handler — gated behind start.
+		// Spawn packet handler (PING receiver / resume reset) — gated behind start.
 		spawn_handle_video_packets(
-			packet_rx,
-			socket,
+			socket.clone(),
+			client_tx,
 			start.waiter(),
 			reset_tx.clone(),
 			resume_pending.clone(),
@@ -420,7 +429,8 @@ impl VideoStream {
 			config,
 			context,
 			keys_rx,
-			packet_tx,
+			socket,
+			client_rx,
 			idr_tx.clone(),
 			idr_tx.subscribe(),
 			invalidate_tx.subscribe(),
@@ -442,8 +452,8 @@ impl VideoStream {
 }
 
 fn spawn_handle_video_packets(
-	mut packet_rx: mpsc::Receiver<PacketBatch>,
-	socket: UdpGsoSocket,
+	socket: Arc<UdpGsoSocket>,
+	client_tx: watch::Sender<ClientEndpoint>,
 	mut start: StartWaiter,
 	reset_tx: broadcast::Sender<u32>,
 	resume_pending: Arc<AtomicBool>,
@@ -455,85 +465,48 @@ fn spawn_handle_video_packets(
 		}
 
 		let mut buf = [0; 1024];
-		let mut client_address = None;
-		// Epoch of the last reset fired; batches packetized before it carry old counters.
+		// Epoch of the last reset fired; frames packetized before it carry old counters.
 		let mut reset_epoch = 0u32;
-		// Rate-limits the GSO-fallback warning.
-		let mut last_send_warn: Option<std::time::Instant> = None;
 
 		// Trigger session shutdown if we exit unexpectedly.
 		let _stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::VideoPacketHandlerStopped);
 		let _delay_stop = stop_session_manager.delay_shutdown_token();
 
 		while !stop_session_manager.is_shutdown_triggered() {
-			tokio::select! {
-				batch = stop_session_manager.wrap_cancel(packet_rx.recv()) => {
-					match batch {
-						Ok(Some(batch)) => {
-							// Taking the batch frees its frame's in-flight slot, so a slow
-							// send doesn't hold back encoding; a stall still fills the
-							// slots with the batches queued behind it.
-							let (epoch, shards) = batch.into_parts();
-							if let Some(addr) = client_address {
-								// Frames from before a resume's reset would reach the new client
-								// with old frame numbers, making it drop the reset frames as stale.
-								if epoch < reset_epoch || shards.shard_count() == 0 {
-									continue;
-								}
-
-								// Sends are wrapped in wrap_cancel so a socket that
-								// stops draining cannot block session shutdown.
-								match stop_session_manager
-									.wrap_cancel(socket.send_batch(&shards, addr))
-									.await
-								{
-									Ok(failed_chunks) => {
-										if failed_chunks > 0
-											&& last_send_warn
-												.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
-										{
-											tracing::warn!(
-												"GSO send failed for {failed_chunks} chunk(s), sent per-shard instead"
-											);
-											last_send_warn = Some(std::time::Instant::now());
-										}
-									},
-									Err(_) => break,
-								}
-							}
-						},
-						Ok(None) => {
-							tracing::debug!("Video packet channel closed.");
-							break;
-						},
-						Err(_) => break,
-					}
+			let message = stop_session_manager.wrap_cancel(socket.recv_from(&mut buf)).await;
+			let (len, address) = match message {
+				Ok(Ok((len, address))) => (len, address),
+				Ok(Err(e)) => {
+					tracing::warn!("Failed to receive message: {e}");
+					break;
 				},
+				Err(_) => break,
+			};
 
-				message = stop_session_manager.wrap_cancel(socket.recv_from(&mut buf)) => {
-					let (len, address) = match message {
-						Ok(Ok((len, address))) => (len, address),
-						Ok(Err(e)) => {
-							tracing::warn!("Failed to receive message: {e}");
-							break;
-						},
-						Err(_) => break,
-					};
+			if &buf[..len] == b"PING" {
+				tracing::trace!("Received video stream PING message from {address}.");
 
-					if &buf[..len] == b"PING" {
-						tracing::trace!("Received video stream PING message from {address}.");
-						client_address = Some(address);
-
-						// Fire a resume's reset now that frames reach the client's current address.
-						if resume_pending.swap(false, Ordering::Relaxed) {
-							tracing::info!("Resumed client address is {address}, resetting video stream.");
-							reset_epoch += 1;
-							let _ = reset_tx.send(reset_epoch);
+				// Fire a resume's reset now that frames reach the client's current address.
+				if resume_pending.swap(false, Ordering::Relaxed) {
+					tracing::info!("Resumed client address is {address}, resetting video stream.");
+					reset_epoch += 1;
+					client_tx.send_replace(ClientEndpoint {
+						addr: Some(address),
+						reset_epoch,
+					});
+					let _ = reset_tx.send(reset_epoch);
+				} else {
+					client_tx.send_if_modified(|ep| {
+						if ep.addr != Some(address) {
+							ep.addr = Some(address);
+							true
+						} else {
+							false
 						}
-					} else {
-						tracing::warn!("Received unknown message on video stream of length {len}.");
-					}
-				},
+					});
+				}
+			} else {
+				tracing::warn!("Received unknown message on video stream of length {len}.");
 			}
 		}
 
@@ -547,14 +520,14 @@ mod tests {
 
 	#[tokio::test]
 	async fn shutdown_before_start_releases_packet_handler() {
-		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
-		let (packet_tx, packet_rx) = mpsc::channel(1);
+		let socket = Arc::new(UdpGsoSocket::new("127.0.0.1", 0).await.unwrap());
+		let (client_tx, mut client_rx) = watch::channel(ClientEndpoint::default());
 		let (reset_tx, _) = broadcast::channel(1);
 		let start = StartSignal::new();
 		let stop = ShutdownManager::new();
 		spawn_handle_video_packets(
-			packet_rx,
-			socket,
+			socket.clone(),
+			client_tx,
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
@@ -562,48 +535,66 @@ mod tests {
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
-		tokio::time::timeout(std::time::Duration::from_secs(1), packet_tx.closed())
-			.await
-			.expect("packet handler kept its socket after shutdown");
+		tokio::time::timeout(std::time::Duration::from_secs(1), async {
+			assert!(client_rx.changed().await.is_err());
+		})
+		.await
+		.expect("packet handler kept its socket after shutdown");
+		assert_eq!(Arc::strong_count(&socket), 1);
 	}
 
 	#[tokio::test]
-	async fn stalled_sender_fills_in_flight_slots() {
-		use std::sync::atomic::AtomicUsize;
-
-		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
-		let (packet_tx, packet_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT);
-		let (reset_tx, _) = broadcast::channel(1);
+	async fn ping_publishes_client_address_and_resume_reset_epoch() {
+		let socket = Arc::new(UdpGsoSocket::new("127.0.0.1", 0).await.unwrap());
+		let server_addr = socket.local_addr().unwrap();
+		let (client_tx, mut client_rx) = watch::channel(ClientEndpoint::default());
+		let (reset_tx, mut reset_rx) = broadcast::channel(1);
+		let resume_pending = Arc::new(AtomicBool::new(false));
 		let start = StartSignal::new();
 		let stop = ShutdownManager::new();
-		// Until started, the sender doesn't drain the channel, like a stalled socket.
 		spawn_handle_video_packets(
-			packet_rx,
 			socket,
+			client_tx,
 			start.waiter(),
 			reset_tx,
-			Arc::new(AtomicBool::new(false)),
+			resume_pending.clone(),
 			stop.clone(),
 		);
-
-		let in_flight = Arc::new(AtomicUsize::new(0));
-		for _ in 0..MAX_FRAMES_IN_FLIGHT {
-			packet_tx.try_send(PacketBatch::holding_slot(&in_flight)).unwrap();
-		}
-		// Queued frames keep their slots, so the encoding thread's gate closes and
-		// it drops captures instead of the queue growing.
-		assert_eq!(in_flight.load(Ordering::Relaxed), MAX_FRAMES_IN_FLIGHT);
-		assert_eq!(packet_tx.capacity(), 0);
-
-		// Once the sender drains the queue, the slots free up.
 		start.trigger();
-		tokio::time::timeout(std::time::Duration::from_secs(1), async {
-			while in_flight.load(Ordering::Relaxed) > 0 {
-				tokio::task::yield_now().await;
+
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let client_addr = client.local_addr().unwrap();
+		client.send_to(b"PING", server_addr).await.unwrap();
+
+		tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.changed())
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			*client_rx.borrow(),
+			ClientEndpoint {
+				addr: Some(client_addr),
+				reset_epoch: 0,
 			}
-		})
-		.await
-		.expect("sender kept in-flight slots after taking their batches");
+		);
+
+		resume_pending.store(true, Ordering::Relaxed);
+		client.send_to(b"PING", server_addr).await.unwrap();
+
+		tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.changed())
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			*client_rx.borrow(),
+			ClientEndpoint {
+				addr: Some(client_addr),
+				reset_epoch: 1,
+			}
+		);
+		assert_eq!(reset_rx.try_recv().unwrap(), 1);
+
+		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
 	}
 
 	#[test]

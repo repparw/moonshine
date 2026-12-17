@@ -118,28 +118,39 @@ impl UdpGsoSocket {
 	///
 	/// GSO availability is re-checked on every call: quinn-udp disables it at
 	/// runtime if the kernel or NIC rejects a segmented send.
+	#[allow(dead_code)]
 	pub async fn send_batch(&self, batch: &ShardBatch, addr: std::net::SocketAddr) -> u32 {
+		self.send_slice(batch.as_bytes(), batch.shard_size(), addr).await
+	}
+
+	/// Send a contiguous slice of equal-sized shards to `addr`.
+	///
+	/// Returns the number of chunks that fell back to per-shard sends because
+	/// the kernel rejected the GSO send (0 on success).
+	///
+	/// GSO availability is re-checked on every call: quinn-udp disables it at
+	/// runtime if the kernel or NIC rejects a segmented send.
+	pub async fn send_slice(&self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32 {
+		if shard_size == 0 || bytes.is_empty() {
+			return 0;
+		}
 		if self.udp_state.max_gso_segments() > 1 {
-			self.send_batch_gso(batch, addr).await
+			self.send_slice_gso(bytes, shard_size, addr).await
 		} else {
-			self.send_shards(batch.as_bytes(), batch.shard_size(), addr).await;
+			self.send_shards(bytes, shard_size, addr).await;
 			0
 		}
 	}
 
-	/// Send a batch as GSO chunks sized to the kernel's segment and datagram
+	/// Send a shard slice as GSO chunks sized to the kernel's segment and datagram
 	/// caps; a frame's batch routinely exceeds both. Uses `try_send` because
 	/// `send` masks every error except `WouldBlock` as success, silently
 	/// discarding the batch.
-	async fn send_batch_gso(&self, batch: &ShardBatch, addr: std::net::SocketAddr) -> u32 {
-		let shard_size = batch.shard_size();
-		if shard_size == 0 {
-			return 0;
-		}
+	async fn send_slice_gso(&self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32 {
 		let segments_per_send = gso_segments_per_send(self.udp_state.max_gso_segments(), shard_size);
 
 		let mut failed_chunks = 0u32;
-		for chunk in batch.as_bytes().chunks(segments_per_send * shard_size) {
+		for chunk in bytes.chunks(segments_per_send * shard_size) {
 			let transmit = Transmit {
 				destination: addr,
 				ecn: None,
@@ -241,6 +252,33 @@ mod tests {
 				assert!(chunk.len() <= MAX_UDP_PAYLOAD, "chunk must fit one datagram");
 				assert!(chunk.len() / shard_size <= 64, "chunk must respect segment cap");
 			}
+		}
+	}
+
+	#[tokio::test]
+	async fn send_slice_delivers_all_shards_over_loopback() {
+		let sender = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let dest = receiver.local_addr().unwrap();
+
+		let shard_size = 256;
+		let shard_count = 6;
+		let mut payload = vec![0u8; shard_size * shard_count];
+		for (i, chunk) in payload.chunks_exact_mut(shard_size).enumerate() {
+			chunk.fill(i as u8 + 1);
+		}
+
+		let fallbacks = sender.send_slice(&payload, shard_size, dest).await;
+		assert_eq!(fallbacks, 0);
+
+		let mut recv_buf = vec![0u8; shard_size + 16];
+		for i in 0..shard_count {
+			let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv_from(&mut recv_buf))
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(n, shard_size);
+			assert!(recv_buf[..n].iter().all(|&b| b == i as u8 + 1));
 		}
 	}
 }
