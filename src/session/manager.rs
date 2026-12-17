@@ -15,6 +15,7 @@ use crate::session::compositor::CompositorConfig;
 use crate::session::stream::StartSignal;
 use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::audio::SurroundParams;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
@@ -441,18 +442,26 @@ impl SessionManager {
 		Ok(())
 	}
 
-	/// Update the session keys for the active session.
-	pub(crate) async fn update_keys(&self, keys: SessionKeyData) -> Result<(), ()> {
-		let guard = self.inner.lock().await;
+	/// Update the session keys (and optional surround params) for the active session.
+	pub(crate) async fn update_keys(
+		&self,
+		keys: SessionKeyData,
+		surround_params: Option<SurroundParams>,
+	) -> Result<(), ()> {
+		let mut guard = self.inner.lock().await;
 
 		if guard.stop.is_shutdown_triggered() {
 			tracing::warn!("Session is shutting down; rejecting resume key update.");
 			return Err(());
 		}
 
-		if !matches!(guard.session.as_ref(), Some(SessionState::Active(_))) {
+		let Some(SessionState::Active(active)) = guard.session.as_mut() else {
 			tracing::warn!("No active streaming session to update keys for.");
 			return Err(());
+		};
+
+		if let Some(sp) = surround_params {
+			active.context_mut().surround_params = Some(sp);
 		}
 
 		if let Some(keys_tx) = &guard.keys_tx {
