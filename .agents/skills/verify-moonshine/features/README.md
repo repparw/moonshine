@@ -1,11 +1,11 @@
-# Moonshine host video verification feature map
+# Choose a host encode case
 
-A feature is verified only when the corresponding **real host** run exits successfully and retains a report with positive encoded-frame count. The tests under `tools/verification` prove only the harness's parsing and verdict behavior.
+After a successful doctor check, run `python3 tools/verification/verify_video.py smoke` with the flags for one row. Keep the same shell and rendering workload. Use a separate output directory for each case.
 
-| Feature | Procedure | Observable outcome |
+| Claim | Smoke flags | Evidence and limit |
 | --- | --- | --- |
-| [SDR H.264 host encode](sdr-host-encode.md) | Default smoke | Encoded frames from the compositor; no client required |
-| [HEVC and AV1 codec initialization](codec-coverage.md) | Per-codec smoke | Frames encoded using each explicitly requested codec |
-| [HDR session mode](hdr-session.md) | HEVC with `--hdr` | Host pipeline accepts HDR session mode; actual HDR pixels require an HDR source |
+| SDR H.264 | `--codec h264` | The compositor, capture and encoder complete frames. Local UDP sends do not establish client delivery. |
+| HEVC or AV1 | `--codec hevc` or `--codec av1` | Each requested codec must initialize and complete frames. Record unsupported hardware separately from a reproduced regression. Never substitute another codec for a failed one. |
+| HDR session mode | `--codec hevc --resolution 3840x2160 --fps 60 --bitrate 150000000 --hdr` | The host accepts HDR mode and encodes frames. The default `vkcube` workload is ordinarily SDR. This cannot establish PQ/BT.2020 pixels, metadata delivery or display behavior. |
 
-**Not covered:** pairing, stream startup from Moonlight, webOS app controls, client decode/display, HDR10 metadata reaching a TV, input or audio playback, network latency. These need different integration procedures. Don't mark them verified based on host encoding alone.
+For every row apply the [host verdict and evidence requirements](../SKILL.md#decide-what-passed). A synthetic host run leaves pairing, audio, input, client decoding, latency and display unverified.
