@@ -9,8 +9,7 @@ mod hdr_sei;
 
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ash::vk;
 use async_shutdown::ShutdownManager;
@@ -23,6 +22,7 @@ use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeSta
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
 
+use crate::session::stream::video::adaptive_fec::{AdaptiveFecController, AdaptiveFecTelemetry};
 use crate::session::stream::video::packetizer::Packetizer;
 use crate::session::stream::video::shard_batch::ShardBatch;
 use crate::session::stream::video::{
@@ -139,7 +139,7 @@ struct LatencySample {
 ///
 /// `elapsed` is the wall-clock time the batch was collected over, used to
 /// derive throughput (fps, bitrate).
-fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) {
+fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration, fec_telemetry: AdaptiveFecTelemetry) {
 	let n = samples.len();
 	if n == 0 {
 		return;
@@ -230,6 +230,9 @@ fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) 
 		send_p50_us = p50(&sends),
 		send_p95_us = p95(&sends),
 		send_p99_us = p99(&sends),
+		fec_percentage = fec_telemetry.fec_percentage,
+		fec_step_downs = fec_telemetry.step_downs,
+		fec_loss_ramps = fec_telemetry.loss_ramps,
 		"Frame latency summary (μs)"
 	);
 }
@@ -292,12 +295,13 @@ struct InFlightGuard(Arc<AtomicUsize>);
 pub(super) struct PacketBatch {
 	epoch: u32,
 	shards: ShardBatch,
-	in_flight: InFlightGuard,
+	in_flight: Option<InFlightGuard>,
 }
 
 impl PacketBatch {
-	/// Release the frame's in-flight slot and return the reset epoch the frame
-	/// was packetized in (see [`ConsumerMessage::ResetCounters`]) and its shards.
+	/// Release the frame's in-flight slot (if this is the frame's final chunk)
+	/// and return the reset epoch the frame was packetized in (see
+	/// [`ConsumerMessage::ResetCounters`]) and its shards.
 	///
 	/// The slot is released here, when the sender dequeues the batch, not when
 	/// its shards are sent or leave the host.
@@ -314,7 +318,7 @@ impl PacketBatch {
 		Self {
 			epoch: 0,
 			shards: ShardBatch::empty(),
-			in_flight: InFlightGuard(in_flight.clone()),
+			in_flight: Some(InFlightGuard(in_flight.clone())),
 		}
 	}
 }
@@ -346,6 +350,8 @@ async fn run_packet_consumer(
 	stats_tx: broadcast::Sender<FrameStats>,
 	in_flight: Arc<AtomicUsize>,
 	idr_tx: broadcast::Sender<()>,
+	loss_signals: Arc<AtomicU64>,
+	mut adaptive_fec: AdaptiveFecController,
 	mut packetizer: Packetizer,
 	ctx: VideoStreamContext,
 	config: VideoStreamConfig,
@@ -367,15 +373,16 @@ async fn run_packet_consumer(
 				frame_number = 0;
 				sequence_number = 0;
 				reset_epoch = epoch;
+				adaptive_fec.reset(std::time::Instant::now());
 				continue;
 			},
 			ConsumerMessage::Frame(frame_context, future) => (frame_context, future),
 		};
 
-		// This frame is in flight until the network sender takes its batch: the
-		// slot travels with the batch below, and the early `continue`s release it
-		// here.
-		let in_flight_slot = InFlightGuard(in_flight.clone());
+		// This frame is in flight until the network sender takes its final chunk:
+		// the slot travels with the final batch below, and any early `continue`
+		// or `break` releases it here.
+		let mut in_flight_slot = Some(InFlightGuard(in_flight.clone()));
 
 		let t_wait_started = std::time::Instant::now();
 		let consumer_queue_dur = t_wait_started.saturating_duration_since(frame_context.submitted_at);
@@ -435,18 +442,23 @@ async fn run_packet_consumer(
 		let processing_latency = t_start.duration_since(frame_context.created_at);
 		let latency_100us = (processing_latency.as_micros() / 100).min(u16::MAX as u128) as u16;
 
-		let shards = match packetizer.packetize(
+		if loss_signals.swap(0, Ordering::AcqRel) > 0 {
+			adaptive_fec.on_loss(t_start);
+		}
+		let fec_percentage = adaptive_fec.on_frame(t_start);
+
+		let mut chunks = match packetizer.begin_frame(
 			&packet.data,
 			is_key_frame,
 			ctx.packet_size,
 			ctx.minimum_fec_packets,
-			config.fec_percentage,
+			fec_percentage,
 			frame_number,
 			&mut sequence_number,
 			rtp_timestamp,
 			latency_100us,
 		) {
-			Ok(shards) => shards,
+			Ok(chunks) => chunks,
 			// Drop just this frame rather than tearing down the session: the
 			// client sees a gap (the frame number was already consumed) and
 			// requests an IDR, which recovers the stream.
@@ -456,26 +468,62 @@ async fn run_packet_consumer(
 			},
 		};
 
-		let t_packetized = std::time::Instant::now();
+		let mut packetize_dur = t_start.elapsed();
+		let mut send_dur = std::time::Duration::ZERO;
+		let mut packetize_failed = false;
+		let mut channel_closed = false;
 
-		// A closed packet channel means the network sender is gone, i.e. the
-		// session is already tearing down. Stop the consumer; the encoding thread
-		// then sees its `frame_ctx_tx` fail and exits too, which drops the
-		// video-pipeline shutdown token and tears the session down.
-		let batch = PacketBatch {
-			epoch: reset_epoch,
-			shards,
-			in_flight: in_flight_slot,
-		};
-		if packet_tx.send(batch).await.is_err() {
-			tracing::debug!("Couldn't send packet batch, video packet channel closed.");
+		loop {
+			let t_chunk_start = std::time::Instant::now();
+			let next = chunks.next_chunk();
+			packetize_dur += t_chunk_start.elapsed();
+
+			let Some(chunk) = next else {
+				break;
+			};
+			let shards = match chunk {
+				Ok(shards) => shards,
+				Err(()) => {
+					tracing::warn!("Failed to packetize encoded frame");
+					packetize_failed = true;
+					break;
+				},
+			};
+
+			// Attach the frame's in-flight slot to its final chunk so the
+			// encoding thread's backpressure gate counts whole frames.
+			let in_flight = if !chunks.has_more() {
+				in_flight_slot.take()
+			} else {
+				None
+			};
+
+			// A closed packet channel means the network sender is gone, i.e. the
+			// session is already tearing down. Stop the consumer; the encoding thread
+			// then sees its `frame_ctx_tx` fail and exits too, which drops the
+			// video-pipeline shutdown token and tears the session down.
+			let batch = PacketBatch {
+				epoch: reset_epoch,
+				shards,
+				in_flight,
+			};
+			let t_send_start = std::time::Instant::now();
+			if packet_tx.send(batch).await.is_err() {
+				tracing::debug!("Couldn't send packet batch, video packet channel closed.");
+				channel_closed = true;
+				break;
+			}
+			send_dur += t_send_start.elapsed();
+		}
+
+		if channel_closed {
 			break;
+		}
+		if packetize_failed {
+			continue;
 		}
 
 		let t_sent = std::time::Instant::now();
-
-		let packetize_dur = t_packetized - t_start;
-		let send_dur = t_sent - t_packetized;
 		let total = t_sent.duration_since(frame_context.created_at);
 
 		// Warn on spike frames (total > frame interval) so they stand out.
@@ -532,7 +580,11 @@ async fn run_packet_consumer(
 
 		// Periodic summary every 5 seconds.
 		if last_summary_time.elapsed() >= std::time::Duration::from_secs(5) && !latency_samples.is_empty() {
-			log_latency_summary(&latency_samples, last_summary_time.elapsed());
+			log_latency_summary(
+				&latency_samples,
+				last_summary_time.elapsed(),
+				adaptive_fec.take_summary_telemetry(),
+			);
 			latency_samples.clear();
 			last_summary_time = std::time::Instant::now();
 		}
@@ -551,6 +603,7 @@ impl VideoPipeline {
 		idr_frame_request_rx: broadcast::Receiver<()>,
 		invalidate_request_rx: broadcast::Receiver<(u32, u32)>,
 		reset_request_rx: broadcast::Receiver<u32>,
+		loss_signals: Arc<AtomicU64>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		start: StartWaiter,
@@ -580,6 +633,7 @@ impl VideoPipeline {
 					idr_frame_request_rx,
 					invalidate_request_rx,
 					reset_request_rx,
+					loss_signals,
 					stop_session_manager,
 					hdr_metadata_tx,
 					start,
@@ -609,6 +663,7 @@ impl VideoPipelineInner {
 		idr_frame_request_rx: broadcast::Receiver<()>,
 		invalidate_request_rx: broadcast::Receiver<(u32, u32)>,
 		reset_request_rx: broadcast::Receiver<u32>,
+		loss_signals: Arc<AtomicU64>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		mut start: StartWaiter,
@@ -651,6 +706,7 @@ impl VideoPipelineInner {
 			idr_frame_request_rx,
 			invalidate_request_rx,
 			reset_request_rx,
+			loss_signals,
 			stop_session_manager,
 			hdr_metadata_tx,
 			stats_tx,
@@ -742,6 +798,7 @@ impl VideoPipelineInner {
 		mut idr_frame_request_rx: broadcast::Receiver<()>,
 		mut invalidate_request_rx: broadcast::Receiver<(u32, u32)>,
 		mut reset_request_rx: broadcast::Receiver<u32>,
+		loss_signals: Arc<AtomicU64>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
@@ -753,8 +810,9 @@ impl VideoPipelineInner {
 			return Err("The compositor was not launched".to_string());
 		};
 
+		let adaptive_fec = AdaptiveFecController::new(&self.config, std::time::Instant::now());
 		let mut packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
-		packetizer.warm_up(self.config.fec_percentage, ctx.minimum_fec_packets);
+		packetizer.warm_up_ladder(adaptive_fec.ladder(), ctx.minimum_fec_packets);
 
 		// The encoder is asynchronous: each `submit()` returns a future that
 		// resolves with that frame's packet once the GPU finishes. We hand each
@@ -790,6 +848,8 @@ impl VideoPipelineInner {
 				stats_tx,
 				in_flight,
 				idr_tx.clone(),
+				loss_signals,
+				adaptive_fec,
 				packetizer,
 				ctx,
 				config,
