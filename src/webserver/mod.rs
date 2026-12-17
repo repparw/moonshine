@@ -36,7 +36,7 @@ use crate::{
 
 use self::pairing::handle_pair_request;
 
-use super::session::stream::audio::AudioChannels;
+use super::session::stream::audio::{AudioChannels, SurroundParams};
 
 mod pairing;
 
@@ -793,6 +793,7 @@ impl Webserver {
 			.unwrap_or(196610); // Default: stereo (0x30002)
 		let audio_channels = AudioChannels::from_wire_or_stereo((surround_audio_info & 0xFFFF) as u8);
 		let audio_channel_mask = surround_audio_info >> 16;
+		let surround_params = SurroundParams::parse_optional(params.remove("surroundParams").as_deref());
 
 		let hdr_mode: u32 = params.remove("hdrMode").and_then(|s| s.parse().ok()).unwrap_or(0);
 		let hdr = hdr_mode != 0;
@@ -816,6 +817,7 @@ impl Webserver {
 				keys: SessionKeys::new(remote_input_key, remote_input_key_id),
 				audio_channels,
 				audio_channel_mask,
+				surround_params,
 				hdr,
 			})
 			.await;
@@ -908,12 +910,17 @@ impl Webserver {
 			},
 		};
 
+		let surround_params = SurroundParams::parse_optional(params.remove("surroundParams").as_deref());
+
 		match self
 			.session_manager
-			.update_keys(SessionKeyData {
-				remote_input_key,
-				remote_input_key_id,
-			})
+			.update_keys(
+				SessionKeyData {
+					remote_input_key,
+					remote_input_key_id,
+				},
+				surround_params,
+			)
 			.await
 		{
 			Ok(()) => {},
