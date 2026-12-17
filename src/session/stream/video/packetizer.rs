@@ -45,6 +45,36 @@ fn fec_parameters(data_shards: usize, percentage: u8, minimum: u32) -> (usize, u
 	((data_shards * percentage).div_ceil(100), percentage)
 }
 
+/// Wire `frame_type` carried in [`VideoFrameHeader`] for Moonlight's depacketizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FrameType {
+	/// Normal predicted (P) frame.
+	Predicted = 1,
+	/// Instantaneous Decoder Refresh (IDR) key frame.
+	Idr = 2,
+	/// Predicted (P) frame encoded after reference frame invalidation.
+	ReferenceFrameInvalidation = 5,
+}
+
+impl FrameType {
+	/// Determine the wire frame type from encoder output and whether reference
+	/// frame invalidation was requested for this frame.
+	///
+	/// An IDR frame always emits [`FrameType::Idr`] (`2`), even when reference
+	/// frame invalidation was requested (for example when the encoder fell back
+	/// to an IDR because no surviving reference remained).
+	pub const fn from_encode(is_key_frame: bool, ref_frame_invalidated: bool) -> Self {
+		if is_key_frame {
+			Self::Idr
+		} else if ref_frame_invalidated {
+			Self::ReferenceFrameInvalidation
+		} else {
+			Self::Predicted
+		}
+	}
+}
+
 #[repr(u8)]
 enum RtpFlag {
 	ContainsPicData = 0x1,
@@ -203,7 +233,7 @@ impl Packetizer {
 	pub fn packetize(
 		&mut self,
 		encoded_data: &[u8],
-		is_key_frame: bool,
+		frame_type: FrameType,
 		requested_packet_size: usize,
 		minimum_fec_packets: u32,
 		fec_percentage: u8,
@@ -216,10 +246,10 @@ impl Packetizer {
 		self.maybe_update_cipher();
 
 		tracing::trace!(
-			"Packetizing frame {}, size={}, keyframe={}",
+			"Packetizing frame {}, size={}, frame_type={:?}",
 			frame_number,
 			encoded_data.len(),
-			is_key_frame
+			frame_type
 		);
 
 		let requested_shard_payload_size = requested_packet_size - NV_VIDEO_PACKET_SIZE;
@@ -234,7 +264,7 @@ impl Packetizer {
 		let video_frame_header = VideoFrameHeader {
 			header_type: 0x01,
 			frame_processing_latency,
-			frame_type: if is_key_frame { 2 } else { 1 },
+			frame_type: frame_type as u8,
 			last_payload_len: last_shard_size as u32,
 		};
 
@@ -496,7 +526,9 @@ mod tests {
 			(4092, vec![(1023, 0); 4]),
 		] {
 			let data = frame(shards);
-			let batch = packetizer().packetize(&data, true, 80, 2, 20, 1, &mut 0, 0, 0).unwrap();
+			let batch = packetizer()
+				.packetize(&data, FrameType::Idr, 80, 2, 20, 1, &mut 0, 0, 0)
+				.unwrap();
 			let blocks = blocks(&batch);
 			let wire: Vec<_> = blocks.iter().map(|block| counts(block[0])).collect();
 			assert_eq!(wire, layout, "{shards} data packets");
@@ -513,7 +545,7 @@ mod tests {
 	#[test]
 	fn oversized_frame_does_not_consume_sequence_numbers() {
 		let mut sequence = 77;
-		let result = packetizer().packetize(&frame(4093), true, 80, 2, 20, 1, &mut sequence, 0, 0);
+		let result = packetizer().packetize(&frame(4093), FrameType::Idr, 80, 2, 20, 1, &mut sequence, 0, 0);
 		assert!(result.is_err());
 		assert_eq!(sequence, 77);
 	}
@@ -524,7 +556,17 @@ mod tests {
 			[(213, 20, 0), (1, 20, 2), (40, 0, 2), (40, 20, u32::MAX), (600, 100, 2)]
 		{
 			let batch = packetizer()
-				.packetize(&frame(data_shards), true, 80, minimum, percentage, 1, &mut 0, 0, 0)
+				.packetize(
+					&frame(data_shards),
+					FrameType::Idr,
+					80,
+					minimum,
+					percentage,
+					1,
+					&mut 0,
+					0,
+					0,
+				)
 				.unwrap();
 			for block in blocks(&batch) {
 				let (data, parity) = counts(block[0]);
@@ -536,5 +578,36 @@ mod tests {
 				assert!(parity > 0, "{data_shards} data packets, minimum {minimum}");
 			}
 		}
+	}
+
+	#[test]
+	fn video_frame_header_serializes_frame_type() {
+		let data = frame(1);
+		for (frame_type, expected_wire) in [
+			(FrameType::Predicted, 1u8),
+			(FrameType::Idr, 2u8),
+			(FrameType::ReferenceFrameInvalidation, 5u8),
+		] {
+			let batch = packetizer()
+				.packetize(&data, frame_type, 80, 0, 0, 1, &mut 0, 0, 0)
+				.unwrap();
+			let first_packet = &batch.as_bytes()[..batch.shard_size()];
+			assert_eq!(
+				first_packet[PAYLOAD_OFFSET + 3],
+				expected_wire,
+				"frame_type={frame_type:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn frame_type_from_encode_prefers_idr_over_rfi() {
+		assert_eq!(FrameType::from_encode(false, false), FrameType::Predicted);
+		assert_eq!(
+			FrameType::from_encode(false, true),
+			FrameType::ReferenceFrameInvalidation
+		);
+		assert_eq!(FrameType::from_encode(true, false), FrameType::Idr);
+		assert_eq!(FrameType::from_encode(true, true), FrameType::Idr);
 	}
 }

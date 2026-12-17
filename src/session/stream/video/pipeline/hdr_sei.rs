@@ -314,6 +314,33 @@ fn leb128_decode(data: &[u8]) -> (u64, usize) {
 	(value, data.len())
 }
 
+/// Whether in-band HDR metadata should be injected for `format`.
+///
+/// AV1 always injects HDR metadata OBUs. H.264 and HEVC only inject SEI NALUs
+/// when `inject_h26x_sei` is enabled, because Moonlight clients strip SEI
+/// NALUs on IDR receipt and use control-stream HDR10 metadata instead.
+pub(crate) fn should_inject_hdr_metadata(format: VideoFormat, inject_h26x_sei: bool) -> bool {
+	match format {
+		VideoFormat::Av1 => true,
+		VideoFormat::H264 | VideoFormat::Hevc => inject_h26x_sei,
+	}
+}
+
+/// Inject HDR metadata in-place into `data` when required for `format`.
+///
+/// Skips allocation and full-buffer copying when `should_inject_hdr_metadata`
+/// returns `false`.
+pub(crate) fn maybe_inject_hdr_metadata(
+	data: &mut Vec<u8>,
+	metadata: &HdrMetadata,
+	format: VideoFormat,
+	inject_h26x_sei: bool,
+) {
+	if should_inject_hdr_metadata(format, inject_h26x_sei) {
+		*data = inject_hdr_metadata(data, metadata, format);
+	}
+}
+
 /// Inject HDR metadata into an encoded bitstream for a key frame.
 ///
 /// Returns a new bitstream with MDCV and CLLI metadata prepended before
@@ -640,5 +667,50 @@ mod tests {
 		expected.extend_from_slice(&build_av1_cll_obu(&m));
 		expected.extend_from_slice(&data[frame_pos..]);
 		assert_eq!(out, expected);
+	}
+
+	#[test]
+	fn test_should_inject_hdr_metadata_policy() {
+		assert!(!should_inject_hdr_metadata(VideoFormat::H264, false));
+		assert!(!should_inject_hdr_metadata(VideoFormat::Hevc, false));
+		assert!(should_inject_hdr_metadata(VideoFormat::Av1, false));
+
+		assert!(should_inject_hdr_metadata(VideoFormat::H264, true));
+		assert!(should_inject_hdr_metadata(VideoFormat::Hevc, true));
+		assert!(should_inject_hdr_metadata(VideoFormat::Av1, true));
+	}
+
+	#[test]
+	fn test_maybe_inject_skips_h26x_without_copy_when_disabled() {
+		let m = test_metadata();
+		for format in [VideoFormat::H264, VideoFormat::Hevc] {
+			let original = vec![0, 0, 0, 1, 0x42, 0x01, 0xAA, 0, 0, 0, 1, 0x02, 0x01, 0xBB];
+			let mut buf = original.clone();
+			let ptr_before = buf.as_ptr();
+
+			maybe_inject_hdr_metadata(&mut buf, &m, format, false);
+
+			assert_eq!(buf, original, "{format:?} should be unmodified when SEI is disabled");
+			assert_eq!(buf.as_ptr(), ptr_before, "{format:?} should not reallocate or copy");
+		}
+	}
+
+	#[test]
+	fn test_maybe_inject_keeps_av1_and_opt_in_h26x() {
+		let m = test_metadata();
+
+		// AV1 always injects even when H.26x SEI injection is disabled.
+		let mut av1 = vec![0x12, 0x00, 0x32, 0x02, 0xAA, 0xBB];
+		let av1_expected = inject_hdr_metadata(&av1, &m, VideoFormat::Av1);
+		maybe_inject_hdr_metadata(&mut av1, &m, VideoFormat::Av1, false);
+		assert_eq!(av1, av1_expected);
+
+		// H.264/HEVC inject when explicitly opted in via the host toggle.
+		for format in [VideoFormat::H264, VideoFormat::Hevc] {
+			let mut data = vec![0, 0, 0, 1, 0x42, 0x01, 0xAA, 0, 0, 0, 1, 0x02, 0x01, 0xBB];
+			let expected = inject_hdr_metadata(&data, &m, format);
+			maybe_inject_hdr_metadata(&mut data, &m, format, true);
+			assert_eq!(data, expected, "{format:?} should inject SEI when enabled");
+		}
 	}
 }

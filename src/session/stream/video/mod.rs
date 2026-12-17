@@ -52,6 +52,16 @@ pub struct VideoStreamConfig {
 	#[serde(default)]
 	pub max_packet_size: usize,
 
+	/// Whether to inject HDR10 SEI NAL units into H.264 and HEVC key frames.
+	///
+	/// Moonlight clients (`moonlight-common-c`) strip SEI NALUs from H.264 and
+	/// HEVC IDR frames and use control-stream HDR metadata instead, so skipping
+	/// in-band SEI injection avoids copying the full IDR buffer. AV1 streams
+	/// always inject HDR metadata OBUs regardless of this setting. Enable this
+	/// only for clients that require in-band H.264/HEVC HDR10 SEI NALUs.
+	#[serde(default)]
+	pub inject_hdr_sei: bool,
+
 	/// Size of the video socket's send buffer, in bytes.
 	///
 	/// Data in the send buffer has already left the pipeline, so it isn't
@@ -111,6 +121,7 @@ impl Default for VideoStreamConfig {
 			fec_percentage: 20,
 			encrypt: false,
 			log_frame_spikes: false,
+			inject_hdr_sei: false,
 			max_packet_size: 0,
 			send_buffer_size: 0,
 		}
