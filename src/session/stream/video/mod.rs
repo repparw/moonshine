@@ -135,8 +135,10 @@ fn keyframe_burst_bytes(bitrate: usize, fps: u32) -> usize {
 pub struct FrameStats {
 	/// Time the frame spent waiting in the compositor's output channel.
 	pub channel_wait: std::time::Duration,
-	/// Time spent importing the DMA-BUF into Vulkan.
-	pub import: std::time::Duration,
+	/// Time spent waiting on the CPU for the compositor's acquire fence (zero on GPU sync_file path).
+	pub fence_wait: std::time::Duration,
+	/// Time spent importing or looking up the DMA-BUF in the encoder cache.
+	pub dmabuf_import: std::time::Duration,
 	/// Time spent on GPU color conversion.
 	pub convert: std::time::Duration,
 	/// Time spent submitting the frame to the asynchronous encoder.

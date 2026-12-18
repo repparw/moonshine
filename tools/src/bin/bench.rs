@@ -162,7 +162,8 @@ struct StatsSummary {
 	bitstream_ready: Option<LatencyDistribution>,
 	gpu_timing_samples: usize,
 	avg_channel_wait_us: f64,
-	avg_import_us: f64,
+	avg_fence_wait_us: f64,
+	avg_dmabuf_import_us: f64,
 	avg_convert_us: f64,
 	avg_consumer_queue_us: f64,
 	avg_packetize_us: f64,
@@ -173,7 +174,8 @@ struct StatsSummary {
 impl StatsSummary {
 	fn avg_accounted_us(&self) -> f64 {
 		self.avg_channel_wait_us
-			+ self.avg_import_us
+			+ self.avg_fence_wait_us
+			+ self.avg_dmabuf_import_us
 			+ self.avg_convert_us
 			+ self.submit.avg_us
 			+ self.encode_wait.avg_us
@@ -213,7 +215,8 @@ struct StatsAccumulator {
 	count: u64,
 	total_us: u128,
 	channel_wait_us: u128,
-	import_us: u128,
+	fence_wait_us: u128,
+	dmabuf_import_us: u128,
 	convert_us: u128,
 	submit_us: u128,
 	consumer_queue_us: u128,
@@ -238,7 +241,8 @@ impl StatsAccumulator {
 			count: 0,
 			total_us: 0,
 			channel_wait_us: 0,
-			import_us: 0,
+			fence_wait_us: 0,
+			dmabuf_import_us: 0,
 			convert_us: 0,
 			submit_us: 0,
 			consumer_queue_us: 0,
@@ -269,7 +273,8 @@ impl StatsAccumulator {
 		let encode_wait = stats.encode_wait.as_micros() as u64;
 		self.total_us += total as u128;
 		self.channel_wait_us += stats.channel_wait.as_micros();
-		self.import_us += stats.import.as_micros();
+		self.fence_wait_us += stats.fence_wait.as_micros();
+		self.dmabuf_import_us += stats.dmabuf_import.as_micros();
 		self.convert_us += stats.convert.as_micros();
 		self.submit_us += submit as u128;
 		self.consumer_queue_us += stats.consumer_queue.as_micros();
@@ -328,7 +333,8 @@ impl StatsAccumulator {
 			}),
 			gpu_timing_samples: self.gpu_encode_samples_us.len(),
 			avg_channel_wait_us: self.channel_wait_us as f64 / self.count as f64,
-			avg_import_us: self.import_us as f64 / self.count as f64,
+			avg_fence_wait_us: self.fence_wait_us as f64 / self.count as f64,
+			avg_dmabuf_import_us: self.dmabuf_import_us as f64 / self.count as f64,
 			avg_convert_us: self.convert_us as f64 / self.count as f64,
 			avg_consumer_queue_us: self.consumer_queue_us as f64 / self.count as f64,
 			avg_packetize_us: self.packetize_us as f64 / self.count as f64,
@@ -398,9 +404,10 @@ impl StatsAccumulator {
 			tracing::info!("  gpu_encode/bitstream_ready: unavailable (0 GPU timestamp samples)");
 		}
 		tracing::info!(
-			"  avg breakdown: ch_wait={avg_channel_wait:.0}us  import={avg_import:.0}us  convert={avg_convert:.0}us  submit={avg_submit:.0}us  enc_wait={avg_encode_wait:.0}us  pkt={avg_packetize:.0}us  send={avg_send:.0}us",
+			"  avg breakdown: ch_wait={avg_channel_wait:.0}us  fence_wait={avg_fence_wait:.0}us  dmabuf_import={avg_dmabuf_import:.0}us  convert={avg_convert:.0}us  submit={avg_submit:.0}us  enc_wait={avg_encode_wait:.0}us  pkt={avg_packetize:.0}us  send={avg_send:.0}us",
 			avg_channel_wait = summary.avg_channel_wait_us,
-			avg_import = summary.avg_import_us,
+			avg_fence_wait = summary.avg_fence_wait_us,
+			avg_dmabuf_import = summary.avg_dmabuf_import_us,
 			avg_convert = summary.avg_convert_us,
 			avg_submit = summary.submit.avg_us,
 			avg_encode_wait = summary.encode_wait.avg_us,
@@ -698,10 +705,11 @@ async fn run_benchmark(
 						if Instant::now() >= warmup_deadline {
 							if args.verbose {
 								tracing::info!(
-									"frame: total={}us ch_wait={}us import={}us convert={}us submit={}us queue={}us enc_wait={}us pkt={}us send={}us {} {}b",
+									"frame: total={}us ch_wait={}us fence_wait={}us dmabuf_import={}us convert={}us submit={}us queue={}us enc_wait={}us pkt={}us send={}us {} {}b",
 									stats.total.as_micros(),
 									stats.channel_wait.as_micros(),
-									stats.import.as_micros(),
+									stats.fence_wait.as_micros(),
+									stats.dmabuf_import.as_micros(),
 									stats.convert.as_micros(),
 									stats.submit.as_micros(),
 									stats.consumer_queue.as_micros(),
@@ -886,12 +894,13 @@ fn print_matrix_summary(reports: &[MatrixReport]) {
 		"Average pipeline breakdown (us/frame): additive stages; delta = total - accounted; queue_diag is included in enc_wait"
 	);
 	tracing::info!(
-		"  {:<8} {:<10} {:>6} {:<5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>8} {:>8} {:>6}",
+		"  {:<8} {:<10} {:>6} {:<5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>8} {:>8} {:>6}",
 		"label",
 		"resolution",
 		"target",
 		"codec",
 		"ch_wait",
+		"fence",
 		"import",
 		"convert",
 		"submit",
@@ -906,13 +915,14 @@ fn print_matrix_summary(reports: &[MatrixReport]) {
 	for report in reports {
 		if let MatrixStatus::Ok(Some(summary)) | MatrixStatus::Interrupted(Some(summary)) = &report.status {
 			tracing::info!(
-				"  {:<8} {:<10} {:>6} {:<5} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>10.0} {:>8.0} {:>8.0} {:>6}",
+				"  {:<8} {:<10} {:>6} {:<5} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>10.0} {:>8.0} {:>8.0} {:>6}",
 				report.resolution_label,
 				report.resolution,
 				report.target_fps,
 				report.codec,
 				summary.avg_channel_wait_us,
-				summary.avg_import_us,
+				summary.avg_fence_wait_us,
+				summary.avg_dmabuf_import_us,
 				summary.avg_convert_us,
 				summary.submit.avg_us,
 				summary.encode_wait.avg_us,
@@ -939,7 +949,8 @@ mod timing_tests {
 	fn frame(gpu_encode: Option<Duration>, bitstream_ready: Option<Duration>) -> FrameStats {
 		FrameStats {
 			channel_wait: Duration::ZERO,
-			import: Duration::ZERO,
+			fence_wait: Duration::ZERO,
+			dmabuf_import: Duration::ZERO,
 			convert: Duration::ZERO,
 			submit: Duration::ZERO,
 			consumer_queue: Duration::ZERO,
