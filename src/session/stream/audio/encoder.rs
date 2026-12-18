@@ -2,7 +2,7 @@ use async_shutdown::ShutdownManager;
 use fec_rs::ReedSolomon;
 use tokio::sync::mpsc;
 
-use crate::crypto::CachedAes128Cbc;
+use crate::crypto::encrypt_cbc;
 use crate::session::SessionKeysReceiver;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::RtpHeader;
@@ -146,7 +146,6 @@ impl AudioEncoderInner {
 		// A buffer for an audio sample after it has been encoded.
 		// TODO: Decide the correct size for this buffer.
 		let mut encoded_audio = vec![0u8; 1400];
-		let mut cbc_cipher = CachedAes128Cbc::new();
 
 		// Pre-seed the recycling pipeline with empty frames.
 		for _ in 0..3 {
@@ -183,24 +182,17 @@ impl AudioEncoderInner {
 				},
 			};
 
-			let shard = &mut shards[sequence_number as usize % NR_DATA_SHARDS];
-			let payload_offset = std::mem::size_of::<RtpHeader>();
+			// Read current keys from watch channel.
+			let keys = &*keys_rx.borrow();
 
-			// Encrypt the audio data directly into the shard buffer if encryption is enabled.
-			let payload_len = match encrypt {
+			// Encrypt the audio data if encryption is enabled.
+			let payload = match encrypt {
 				true => {
-					let keys = keys_rx.borrow();
-					let iv_val = (keys.remote_input_key_id as u32).wrapping_add(sequence_number as u32);
-					let mut iv = [0u8; 16];
-					iv[..4].copy_from_slice(&iv_val.to_be_bytes());
-					match cbc_cipher.encrypt_into_slice(
-						keys.remote_input_key_id,
-						&keys.remote_input_key,
-						&iv,
-						&encoded_audio[..encoded_size],
-						&mut shard[payload_offset..],
-					) {
-						Ok(len) => len,
+					let iv = keys.remote_input_key_id as u32 + sequence_number as u32;
+					let mut iv = iv.to_be_bytes().to_vec();
+					iv.extend([0u8; 12]);
+					match encrypt_cbc(&encoded_audio[..encoded_size], &keys.remote_input_key, &iv) {
+						Ok(payload) => payload,
 						Err(e) => {
 							tracing::warn!("Failed to encrypt audio: {e}");
 							let _ = frame_recycle_tx.try_send(AudioFrame {
@@ -211,12 +203,10 @@ impl AudioEncoderInner {
 						},
 					}
 				},
-				false => {
-					shard[payload_offset..payload_offset + encoded_size]
-						.copy_from_slice(&encoded_audio[..encoded_size]);
-					encoded_size
-				},
+				false => encoded_audio[..encoded_size].to_vec(),
 			};
+
+			let shard = &mut shards[sequence_number as usize % NR_DATA_SHARDS];
 
 			{
 				// Set the RTP header in the memory of the shard.
@@ -237,8 +227,17 @@ impl AudioEncoderInner {
 
 			sequence_number = sequence_number.wrapping_add(1);
 
+			// Copy the payload to the shard.
+			unsafe {
+				std::ptr::copy_nonoverlapping(
+					payload.as_ptr(),
+					shard.as_mut_ptr().add(std::mem::size_of::<RtpHeader>()),
+					payload.len(),
+				);
+			}
+
 			// Crop the shard to the length that we want to send it.
-			let data_shard_size = payload_offset + payload_len;
+			let data_shard_size = std::mem::size_of::<RtpHeader>() + payload.len();
 			let data_shard = shard[..data_shard_size].to_vec();
 
 			if packet_tx.blocking_send(data_shard).is_err() {
@@ -282,7 +281,7 @@ impl AudioEncoderInner {
 							shard
 								.as_mut_ptr()
 								.add(std::mem::size_of::<RtpHeader>() + std::mem::size_of::<AudioFecHeader>()),
-							payload_len,
+							payload.len(),
 						);
 					}
 
@@ -298,7 +297,7 @@ impl AudioEncoderInner {
 					}
 
 					let parity_shard_size =
-						std::mem::size_of::<RtpHeader>() + std::mem::size_of::<AudioFecHeader>() + payload_len;
+						std::mem::size_of::<RtpHeader>() + std::mem::size_of::<AudioFecHeader>() + payload.len();
 					let parity_shard = shard[..parity_shard_size].to_vec();
 
 					if packet_tx.blocking_send(parity_shard).is_err() {

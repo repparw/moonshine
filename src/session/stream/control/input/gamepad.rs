@@ -246,6 +246,11 @@ impl GamepadUpdate {
 	pub fn button_flags(&self) -> u32 {
 		self.button_flags
 	}
+
+	#[cfg(test)]
+	pub fn left_stick(&self) -> (i16, i16) {
+		self.left_stick
+	}
 }
 
 #[derive(Debug)]

@@ -137,24 +137,43 @@ impl InputEvent {
 	}
 }
 
+/// Maximum number of non-lifecycle `GamepadUpdate` state transitions queued per
+/// gamepad slot while the gamepad handler is busy. Analog-only updates (same
+/// `button_flags` and `active_gamepad_mask`) coalesce in place without consuming
+/// additional capacity; under button-transition saturation, the oldest queued
+/// update for that slot is evicted so the latest state (including button release)
+/// is never dropped.
+const MAX_QUEUED_UPDATES_PER_SLOT: usize = 32;
+
 /// Maximum number of non-lifecycle auxiliary gamepad events (touch, motion, battery)
 /// queued before dropping new auxiliary events while the gamepad thread is busy.
 /// Lifecycle events (`GamepadInfo`, `GamepadEnableHaptics`, and disconnect masks)
 /// are never dropped.
 const MAX_QUEUED_AUX_EVENTS: usize = 64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueKind {
+	Lifecycle,
+	Update { slot: u8 },
+	Aux,
+}
+
+struct QueueEntry {
+	kind: QueueKind,
+	event: InputEvent,
+	feedback: mpsc::Sender<FeedbackCommand>,
+}
+
 struct GamepadQueueState {
-	/// Ordered lifecycle events (`GamepadInfo`, `GamepadEnableHaptics`, disconnect
-	/// `GamepadUpdate`) and bounded auxiliary events (`GamepadTouch`, `GamepadMotion`,
-	/// `GamepadBattery`). Drained before `latest_updates` so lifecycle events always
-	/// execute in order before subsequent coalesced updates.
-	events: VecDeque<(InputEvent, mpsc::Sender<FeedbackCommand>)>,
-	/// Latest coalesced `GamepadUpdate` per gamepad slot (0..16).
-	latest_updates: [Option<(GamepadUpdate, mpsc::Sender<FeedbackCommand>)>; 16],
+	/// Single FIFO queue preserving strict causal ordering across lifecycle events,
+	/// button transitions, and auxiliary events.
+	queue: VecDeque<QueueEntry>,
+	/// Number of queued non-disconnect `GamepadUpdate` entries per slot (0..16).
+	queued_updates: [usize; 16],
 	/// Last observed `active_gamepad_mask` so disconnect transitions (any bit
-	/// transitioning 1 -> 0) are promoted into the ordered lifecycle queue.
+	/// transitioning 1 -> 0) are classified as `QueueKind::Lifecycle`.
 	last_active_mask: u16,
-	/// Number of auxiliary (droppable) events currently in `events`.
+	/// Number of auxiliary (droppable) events currently in `queue`.
 	aux_events: usize,
 	/// Set when `InputHandler` is dropped.
 	closed: bool,
@@ -162,9 +181,16 @@ struct GamepadQueueState {
 
 /// Lock-light, non-blocking queue bridging `run_control_loop` and `run_gamepad_handler`.
 ///
-/// `push()` never awaits backpressure: `GamepadUpdate` coalesces per slot, auxiliary
-/// events are bounded, and lifecycle events (`GamepadInfo`, disconnect masks) are
-/// always preserved in order.
+/// `push()` never awaits backpressure:
+/// - Pure analog `GamepadUpdate` packets (unchanged `button_flags` and
+///   `active_gamepad_mask`, with no intervening lifecycle boundary) coalesce in place.
+/// - Button press/release transitions are preserved in strict FIFO order; if a slot
+///   saturates `MAX_QUEUED_UPDATES_PER_SLOT`, the oldest queued update for that slot
+///   is evicted so the latest state (especially button release) is never dropped.
+/// - Lifecycle events (`GamepadInfo`, `GamepadEnableHaptics`, disconnect masks) are
+///   never dropped or evicted and preserve strict ordering with surrounding updates.
+/// - Auxiliary events (`GamepadTouch`, `GamepadMotion`, `GamepadBattery`) are bounded
+///   by `MAX_QUEUED_AUX_EVENTS` without affecting `GamepadUpdate` or lifecycle events.
 struct GamepadEventQueue {
 	state: StdMutex<GamepadQueueState>,
 	notify: Notify,
@@ -174,8 +200,8 @@ impl GamepadEventQueue {
 	fn new() -> Arc<Self> {
 		Arc::new(Self {
 			state: StdMutex::new(GamepadQueueState {
-				events: VecDeque::new(),
-				latest_updates: [const { None }; 16],
+				queue: VecDeque::new(),
+				queued_updates: [0; 16],
 				last_active_mask: 0,
 				aux_events: 0,
 				closed: false,
@@ -193,29 +219,77 @@ impl GamepadEventQueue {
 					state.last_active_mask = update.active_gamepad_mask;
 
 					if has_disconnect {
-						// Clear any stale coalesced updates for disconnected slots so they
-						// cannot run after the disconnect transition.
-						for (i, slot) in state.latest_updates.iter_mut().enumerate() {
-							if update.active_gamepad_mask & (1 << i) == 0 {
-								*slot = None;
+						state.queue.push_back(QueueEntry {
+							kind: QueueKind::Lifecycle,
+							event: InputEvent::GamepadUpdate(update),
+							feedback,
+						});
+					} else if (update.index as usize) < state.queued_updates.len() {
+						let slot = update.index as u8;
+
+						// Coalesce pure analog updates in-place with the most recent queued
+						// update for this slot if button flags and active mask are unchanged
+						// and no lifecycle event occurred in between.
+						let mut coalesce_idx = None;
+						for (idx, entry) in state.queue.iter().enumerate().rev() {
+							match entry.kind {
+								QueueKind::Lifecycle => break,
+								QueueKind::Update { slot: existing_slot } if existing_slot == slot => {
+									if let InputEvent::GamepadUpdate(existing) = &entry.event
+										&& existing.button_flags() == update.button_flags()
+										&& existing.active_gamepad_mask == update.active_gamepad_mask
+									{
+										coalesce_idx = Some(idx);
+									}
+									break;
+								},
+								_ => {},
 							}
 						}
-						state.events.push_back((InputEvent::GamepadUpdate(update), feedback));
-					} else if (update.index as usize) < state.latest_updates.len() {
-						let idx = update.index as usize;
-						state.latest_updates[idx] = Some((update, feedback));
+
+						if let Some(idx) = coalesce_idx {
+							let entry = &mut state.queue[idx];
+							entry.event = InputEvent::GamepadUpdate(update);
+							entry.feedback = feedback;
+						} else {
+							let slot_idx = slot as usize;
+							if state.queued_updates[slot_idx] >= MAX_QUEUED_UPDATES_PER_SLOT
+								&& let Some(pos) = state.queue.iter().position(|e| e.kind == QueueKind::Update { slot })
+							{
+								state.queue.remove(pos);
+								state.queued_updates[slot_idx] -= 1;
+							}
+							state.queued_updates[slot_idx] += 1;
+							state.queue.push_back(QueueEntry {
+								kind: QueueKind::Update { slot },
+								event: InputEvent::GamepadUpdate(update),
+								feedback,
+							});
+						}
 					} else if state.aux_events < MAX_QUEUED_AUX_EVENTS {
 						state.aux_events += 1;
-						state.events.push_back((InputEvent::GamepadUpdate(update), feedback));
+						state.queue.push_back(QueueEntry {
+							kind: QueueKind::Aux,
+							event: InputEvent::GamepadUpdate(update),
+							feedback,
+						});
 					}
 				},
 				InputEvent::GamepadInfo(_) | InputEvent::GamepadEnableHaptics => {
-					state.events.push_back((event, feedback));
+					state.queue.push_back(QueueEntry {
+						kind: QueueKind::Lifecycle,
+						event,
+						feedback,
+					});
 				},
 				aux_event => {
 					if state.aux_events < MAX_QUEUED_AUX_EVENTS {
 						state.aux_events += 1;
-						state.events.push_back((aux_event, feedback));
+						state.queue.push_back(QueueEntry {
+							kind: QueueKind::Aux,
+							event: aux_event,
+							feedback,
+						});
 					} else {
 						tracing::trace!("Dropping auxiliary gamepad event while gamepad handler is busy");
 					}
@@ -235,21 +309,17 @@ impl GamepadEventQueue {
 
 	fn try_pop(&self) -> Option<(InputEvent, mpsc::Sender<FeedbackCommand>)> {
 		let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-		if let Some((event, feedback)) = state.events.pop_front() {
-			if matches!(
-				event,
-				InputEvent::GamepadTouch(_) | InputEvent::GamepadMotion(_) | InputEvent::GamepadBattery(_)
-			) {
+		let entry = state.queue.pop_front()?;
+		match entry.kind {
+			QueueKind::Lifecycle => {},
+			QueueKind::Update { slot } => {
+				state.queued_updates[slot as usize] = state.queued_updates[slot as usize].saturating_sub(1);
+			},
+			QueueKind::Aux => {
 				state.aux_events = state.aux_events.saturating_sub(1);
-			}
-			return Some((event, feedback));
+			},
 		}
-		for slot in state.latest_updates.iter_mut() {
-			if let Some((update, feedback)) = slot.take() {
-				return Some((InputEvent::GamepadUpdate(update), feedback));
-			}
-		}
-		None
+		Some((entry.event, entry.feedback))
 	}
 
 	async fn recv(&self) -> Option<(InputEvent, mpsc::Sender<FeedbackCommand>)> {
@@ -394,22 +464,10 @@ impl InputHandler {
 	}
 }
 
-/// Minimal backend trait for [`GamepadSlot`] so timer and remap behavior can be
-/// unit-tested without opening `/dev/uinput`.
-trait GamepadDevice {
-	fn set_pressed(&self, button_flags: u32);
-}
-
-impl GamepadDevice for Gamepad {
-	fn set_pressed(&self, button_flags: u32) {
-		Gamepad::set_pressed(self, button_flags);
-	}
-}
-
 /// Per-gamepad slot holding the inputtino wrapper, remap state, and rumble tracking.
-struct GamepadSlot<G = Gamepad> {
+struct GamepadSlot {
 	/// The underlying inputtino joypad.
-	gamepad: G,
+	gamepad: Gamepad,
 
 	/// Hold-to-Home button remap state machine.
 	remap: HoldToHome,
@@ -435,7 +493,7 @@ struct GamepadSlot<G = Gamepad> {
 	home_rumble_off_at: Option<Instant>,
 }
 
-impl GamepadSlot<Gamepad> {
+impl GamepadSlot {
 	async fn new(
 		info: &GamepadInfo,
 		feedback_tx: mpsc::Sender<FeedbackCommand>,
@@ -443,44 +501,26 @@ impl GamepadSlot<Gamepad> {
 		timer_wake: Arc<Notify>,
 	) -> Result<Self, ()> {
 		let gamepad = Gamepad::new(info, feedback_tx.clone()).await?;
-		Ok(Self::from_device(gamepad, info.index, feedback_tx, config, timer_wake))
-	}
-}
-
-impl<G: GamepadDevice> GamepadSlot<G> {
-	fn from_device(
-		gamepad: G,
-		index: u8,
-		feedback_tx: mpsc::Sender<FeedbackCommand>,
-		config: &GamepadConfig,
-		timer_wake: Arc<Notify>,
-	) -> Self {
-		Self {
+		Ok(Self {
 			gamepad,
 			remap: HoldToHome::new(config),
 			feedback_tx,
-			index,
+			index: info.index,
 			timer_wake,
 			home_rumble_intensity: config.home_button.rumble_intensity,
 			home_rumble_duration: Duration::from_millis(config.home_button.rumble_duration_ms),
 			home_rumble_off_at: None,
-		}
+		})
 	}
 
 	/// Apply button flags through the remap layer. Returns any transition.
 	fn apply_buttons(&mut self, flags: u32, now: Instant) -> HoldTransition {
-		let prev_deadline = self.next_deadline();
 		let (remapped, transition) = self.remap.apply(flags, now);
 		self.gamepad.set_pressed(remapped);
 		self.check_rumble(now);
-		let transition = self.maybe_fire_rumble(transition, now);
-		let new_deadline = self.next_deadline();
-		// Only wake the timer task when a deadline changed and either hold-to-Home
-		// remapping is enabled or a deadline (e.g. rumble pulse) is active.
-		if new_deadline != prev_deadline && (self.remap.is_enabled() || new_deadline.is_some()) {
-			self.timer_wake.notify_one();
-		}
-		transition
+		// Wake the timer task so it can pick up any new deadline.
+		self.timer_wake.notify_one();
+		self.maybe_fire_rumble(transition, now)
 	}
 
 	/// Advance the remap state machine using internally tracked button state.
@@ -651,34 +691,34 @@ async fn run_gamepad_handler(
 					continue;
 				}
 
-				// Acquire `gamepads` once for the common connected-slot path, unlocking
-				// only when auto-creating a missing gamepad (e.g. Moonlight Android OSC
-				// sending GamepadUpdate before GamepadInfo).
-				let mut gamepads_guard = gamepads.lock().await;
-				if gamepads_guard[idx].is_none()
-					&& gamepad_update.active_gamepad_mask & (1 << gamepad_update.index) != 0
-				{
-					drop(gamepads_guard);
+				// Some clients (e.g. Moonlight Android OSC) send GamepadUpdate without a
+				// preceding GamepadInfo. Auto-create a default gamepad in that case.
+				let needs_create = {
+					let gamepads = gamepads.lock().await;
+					gamepads[idx].is_none() && gamepad_update.active_gamepad_mask & (1 << gamepad_update.index) != 0
+				};
+
+				if needs_create {
 					tracing::debug!(
 						"Received update for gamepad {} before arrival, auto-creating default gamepad.",
 						gamepad_update.index
 					);
 					let synthetic_info = GamepadInfo::default_for_index(gamepad_update.index as u8);
-					let new_slot = GamepadSlot::new(
+					if let Ok(new_slot) = GamepadSlot::new(
 						&synthetic_info,
 						feedback_tx.clone(),
 						&gamepad_config,
 						timer_wake.clone(),
 					)
 					.await
-					.ok();
-					gamepads_guard = gamepads.lock().await;
-					if gamepads_guard[idx].is_none() {
-						gamepads_guard[idx] = new_slot;
+					{
+						let mut gamepads = gamepads.lock().await;
+						gamepads[idx] = Some(new_slot);
 					}
 				}
 
-				match gamepads_guard[idx].as_mut() {
+				let mut gamepads = gamepads.lock().await;
+				match gamepads[idx].as_mut() {
 					Some(slot) => {
 						let now = Instant::now();
 						slot.apply_buttons(gamepad_update.button_flags(), now);
@@ -692,7 +732,7 @@ async fn run_gamepad_handler(
 
 				// Disconnect gamepads that are no longer active. The remap state is
 				// owned by the GamepadSlot, so dropping it resets the hold-to-Home state.
-				for (i, slot) in gamepads_guard.iter_mut().enumerate() {
+				for (i, slot) in gamepads.iter_mut().enumerate() {
 					if slot.is_some() && gamepad_update.active_gamepad_mask & (1 << i) == 0 {
 						tracing::debug!("Gamepad {} disconnected.", i);
 						*slot = None;
@@ -712,7 +752,7 @@ async fn run_gamepad_handler(
 	tracing::debug!("Input handler stopped.");
 }
 
-async fn run_timer_task<G: GamepadDevice>(gamepads: Arc<Mutex<[Option<GamepadSlot<G>>; 16]>>, wake: Arc<Notify>) {
+async fn run_timer_task(gamepads: Arc<Mutex<[Option<GamepadSlot>; 16]>>, wake: Arc<Notify>) {
 	loop {
 		// Find the soonest deadline across all gamepads.
 		let next_deadline = {
@@ -886,13 +926,20 @@ mod tests {
 		super::GamepadUpdate::from_bytes(&buf).unwrap()
 	}
 
+	fn make_gamepad_motion(index: u8) -> super::GamepadMotion {
+		let mut buf = [0u8; 16];
+		buf[0] = index;
+		buf[1] = 1; // ACCELERATION
+		super::GamepadMotion::from_bytes(&buf).unwrap()
+	}
+
 	#[test]
-	fn gamepad_queue_coalesces_500hz_bursts_and_preserves_lifecycle_events() {
+	fn gamepad_queue_coalesces_500hz_analog_burst_and_preserves_lifecycle_order() {
 		use super::{GamepadEventQueue, GamepadInfo, InputEvent};
 		let queue = GamepadEventQueue::new();
 		let (fb_tx, _fb_rx) = tokio::sync::mpsc::channel(64);
 
-		// Simulate GamepadInfo followed by a 500 Hz burst of 200 updates while the handler is busy.
+		// Simulate GamepadInfo followed by a 500 Hz burst of 200 analog-only updates.
 		queue.push(
 			InputEvent::GamepadInfo(GamepadInfo::default_for_index(0)),
 			fb_tx.clone(),
@@ -909,10 +956,17 @@ mod tests {
 		assert!(matches!(first, InputEvent::GamepadInfo(info) if info.index == 0));
 
 		let (second, _) = queue.try_pop().expect("latest GamepadUpdate must be preserved");
-		assert!(matches!(second, InputEvent::GamepadUpdate(u) if u.index == 0 && u.active_gamepad_mask == 0b1));
-		assert!(queue.try_pop().is_none(), "stale updates should have coalesced");
+		assert!(matches!(
+			second,
+			InputEvent::GamepadUpdate(u) if u.index == 0 && u.active_gamepad_mask == 0b1 && u.left_stick().0 == 199
+		));
+		assert!(queue.try_pop().is_none(), "stale analog updates should have coalesced");
 
-		// Now simulate a disconnect mask followed immediately by reconnect GamepadInfo and a new update.
+		// Now simulate an active update, a disconnect mask, reconnect GamepadInfo, and a new update.
+		queue.push(
+			InputEvent::GamepadUpdate(make_gamepad_update(0, 0b1, 0x01, 10)),
+			fb_tx.clone(),
+		);
 		queue.push(
 			InputEvent::GamepadUpdate(make_gamepad_update(0, 0b0, 0, 0)),
 			fb_tx.clone(),
@@ -926,138 +980,208 @@ mod tests {
 			fb_tx.clone(),
 		);
 
+		let (e0, _) = queue
+			.try_pop()
+			.expect("pre-disconnect update must stay before disconnect");
+		assert!(matches!(e0, InputEvent::GamepadUpdate(u) if u.button_flags() == 0x01 && u.left_stick().0 == 10));
 		let (e1, _) = queue.try_pop().expect("disconnect update must be preserved");
 		assert!(matches!(e1, InputEvent::GamepadUpdate(u) if u.active_gamepad_mask == 0b0));
 		let (e2, _) = queue.try_pop().expect("reconnect GamepadInfo must be preserved");
 		assert!(matches!(e2, InputEvent::GamepadInfo(info) if info.index == 0));
 		let (e3, _) = queue.try_pop().expect("post-reconnect update must be preserved");
-		assert!(matches!(e3, InputEvent::GamepadUpdate(u) if u.button_flags() == 0x10));
+		assert!(matches!(e3, InputEvent::GamepadUpdate(u) if u.button_flags() == 0x10 && u.left_stick().0 == 42));
+		assert!(queue.try_pop().is_none());
 	}
 
-	#[derive(Default)]
-	struct MockGamepad {
-		pressed: std::sync::atomic::AtomicU32,
-	}
-
-	impl super::GamepadDevice for MockGamepad {
-		fn set_pressed(&self, button_flags: u32) {
-			self.pressed.store(button_flags, std::sync::atomic::Ordering::Relaxed);
-		}
-	}
-
-	#[tokio::test]
-	async fn timer_wake_is_not_signaled_when_hold_to_home_disabled() {
-		use super::gamepad::GamepadConfig;
-		use super::{GamepadSlot, Instant, Notify};
-		use std::sync::Arc;
-		use std::sync::atomic::{AtomicUsize, Ordering};
-
-		let wake = Arc::new(Notify::new());
-		let wake_count = Arc::new(AtomicUsize::new(0));
-		let wake_for_task = Arc::clone(&wake);
-		let count_for_task = Arc::clone(&wake_count);
-		let watcher = tokio::spawn(async move {
-			loop {
-				wake_for_task.notified().await;
-				count_for_task.fetch_add(1, Ordering::Relaxed);
-			}
-		});
-		tokio::task::yield_now().await;
-
+	#[test]
+	fn gamepad_queue_preserves_button_press_and_release_ordering_during_analog_burst() {
+		use super::{GamepadEventQueue, InputEvent};
+		let queue = GamepadEventQueue::new();
 		let (fb_tx, _fb_rx) = tokio::sync::mpsc::channel(64);
-		let config = GamepadConfig::default(); // hold_ms == 0
-		let mut slot = GamepadSlot::from_device(MockGamepad::default(), 0, fb_tx, &config, Arc::clone(&wake));
 
-		let now = Instant::now();
-		for i in 0..500u32 {
-			slot.apply_buttons(i, now + std::time::Duration::from_millis((i * 2) as u64));
+		// Rapid tap (press A, analog burst while held, release A, analog burst after release).
+		const BTN_A: u32 = 0x1000;
+		for lx in 1..=50i16 {
+			queue.push(
+				InputEvent::GamepadUpdate(make_gamepad_update(0, 0b1, BTN_A, lx)),
+				fb_tx.clone(),
+			);
 		}
-		tokio::task::yield_now().await;
-		watcher.abort();
+		for lx in 51..=100i16 {
+			queue.push(
+				InputEvent::GamepadUpdate(make_gamepad_update(0, 0b1, 0, lx)),
+				fb_tx.clone(),
+			);
+		}
+
+		let (press, _) = queue
+			.try_pop()
+			.expect("button press must not be overwritten by release");
+		assert!(matches!(
+			press,
+			InputEvent::GamepadUpdate(u) if u.button_flags() == BTN_A && u.left_stick().0 == 50
+		));
+
+		let (release, _) = queue.try_pop().expect("button release must be preserved in order");
+		assert!(matches!(
+			release,
+			InputEvent::GamepadUpdate(u) if u.button_flags() == 0 && u.left_stick().0 == 100
+		));
+		assert!(queue.try_pop().is_none());
+	}
+
+	#[test]
+	fn gamepad_queue_preserves_final_button_release_and_ordering_under_saturation() {
+		use super::{GamepadEventQueue, InputEvent, MAX_QUEUED_UPDATES_PER_SLOT};
+		let queue = GamepadEventQueue::new();
+		let (fb_tx, _fb_rx) = tokio::sync::mpsc::channel(64);
+
+		// Saturate slot 0 with 500 alternating press/release transitions, ending with release (0).
+		const BTN_A: u32 = 0x1000;
+		for seq in 0..500i16 {
+			let flags = if seq % 2 == 0 { BTN_A } else { 0 };
+			queue.push(
+				InputEvent::GamepadUpdate(make_gamepad_update(0, 0b1, flags, seq)),
+				fb_tx.clone(),
+			);
+		}
+
+		let mut drained = Vec::new();
+		while let Some((event, _)) = queue.try_pop() {
+			match event {
+				InputEvent::GamepadUpdate(u) => drained.push((u.button_flags(), u.left_stick().0)),
+				other => panic!("unexpected event: {other:?}"),
+			}
+		}
 
 		assert_eq!(
-			wake_count.load(Ordering::Relaxed),
-			0,
-			"hold_ms == 0 must produce 0 timer wakeups"
+			drained.len(),
+			MAX_QUEUED_UPDATES_PER_SLOT,
+			"slot queue must remain bounded under saturation"
+		);
+		// Surviving transitions must be in strict chronological order.
+		for pair in drained.windows(2) {
+			assert!(pair[0].1 < pair[1].1, "updates must stay strictly ordered: {pair:?}");
+		}
+		// Final state must be the last update (seq=499, button released).
+		assert_eq!(
+			drained.last().copied(),
+			Some((0, 499)),
+			"final button release must never be dropped under saturation"
+		);
+	}
+
+	#[test]
+	fn gamepad_queue_preserves_ordering_under_aux_saturation_and_multi_slot_bursts() {
+		use super::{GamepadEventQueue, GamepadInfo, InputEvent, MAX_QUEUED_AUX_EVENTS};
+		let queue = GamepadEventQueue::new();
+		let (fb_tx, _fb_rx) = tokio::sync::mpsc::channel(64);
+
+		const BTN_A: u32 = 0x1000;
+		const BTN_B: u32 = 0x2000;
+
+		// Flood auxiliary motion events while interleaving multi-slot lifecycle and button transitions.
+		for _ in 0..100 {
+			queue.push(InputEvent::GamepadMotion(make_gamepad_motion(0)), fb_tx.clone());
+		}
+		queue.push(
+			InputEvent::GamepadUpdate(make_gamepad_update(0, 0b1, BTN_A, 1)),
+			fb_tx.clone(),
+		);
+		queue.push(
+			InputEvent::GamepadInfo(GamepadInfo::default_for_index(1)),
+			fb_tx.clone(),
+		);
+		queue.push(
+			InputEvent::GamepadUpdate(make_gamepad_update(1, 0b11, BTN_B, 2)),
+			fb_tx.clone(),
+		);
+		for _ in 0..100 {
+			queue.push(InputEvent::GamepadMotion(make_gamepad_motion(1)), fb_tx.clone());
+		}
+		queue.push(
+			InputEvent::GamepadUpdate(make_gamepad_update(0, 0b11, 0, 3)),
+			fb_tx.clone(),
+		);
+		queue.push(
+			InputEvent::GamepadUpdate(make_gamepad_update(1, 0b11, 0, 4)),
+			fb_tx.clone(),
+		);
+
+		let mut aux_count = 0usize;
+		let mut ordered_non_aux = Vec::new();
+		while let Some((event, _)) = queue.try_pop() {
+			match event {
+				InputEvent::GamepadMotion(_) => aux_count += 1,
+				InputEvent::GamepadInfo(info) => ordered_non_aux.push(format!("info:{}", info.index)),
+				InputEvent::GamepadUpdate(u) => {
+					ordered_non_aux.push(format!("upd:{}:{:#x}:{}", u.index, u.button_flags(), u.left_stick().0));
+				},
+				other => panic!("unexpected event: {other:?}"),
+			}
+		}
+
+		assert_eq!(aux_count, MAX_QUEUED_AUX_EVENTS);
+		assert_eq!(
+			ordered_non_aux,
+			vec![
+				"upd:0:0x1000:1",
+				"info:1",
+				"upd:1:0x2000:2",
+				"upd:0:0x0:3",
+				"upd:1:0x0:4",
+			],
+			"lifecycle and button press/release events must preserve exact causal order under aux saturation"
 		);
 	}
 
 	#[tokio::test]
-	async fn hold_to_home_activates_and_fires_rumble_at_deadline() {
-		use super::gamepad::{GamepadConfig, HomeButtonConfig};
-		use super::remap::{BACK_FLAG, SPECIAL_FLAG};
-		use super::{FeedbackCommand, GamepadSlot, Instant, Mutex, Notify, run_timer_task};
-		use std::sync::Arc;
-		use std::sync::atomic::Ordering;
-		use std::time::Duration;
+	async fn gamepad_queue_push_is_nonblocking_while_consumer_is_stalled() {
+		use super::{GamepadEventQueue, InputEvent};
+		use std::time::{Duration, Instant};
 
-		let wake = Arc::new(Notify::new());
-		let (fb_tx, mut fb_rx) = tokio::sync::mpsc::channel(64);
-		let config = GamepadConfig {
-			home_button: HomeButtonConfig {
-				hold_ms: 30,
-				rumble_duration_ms: 25,
-				rumble_intensity: 0.5,
-				suppress_home: false,
-			},
-		};
-		let gamepads: Arc<Mutex<[Option<GamepadSlot<MockGamepad>>; 16]>> = Arc::new(Mutex::new([const { None }; 16]));
-		{
-			let mut guard = gamepads.lock().await;
-			guard[0] = Some(GamepadSlot::from_device(
-				MockGamepad::default(),
-				0,
-				fb_tx,
-				&config,
-				Arc::clone(&wake),
-			));
+		let queue = GamepadEventQueue::new();
+		let (fb_tx, _fb_rx) = tokio::sync::mpsc::channel(64);
+		let consumer_queue = std::sync::Arc::clone(&queue);
+
+		// Simulate gamepad handler stalled for 50ms (e.g. Gamepad::new / uinput creation).
+		let consumer = tokio::spawn(async move {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+			let mut last_release = None;
+			while let Some((event, _)) = consumer_queue.recv().await {
+				if let InputEvent::GamepadUpdate(u) = event {
+					last_release = Some((u.button_flags(), u.left_stick().0));
+				}
+			}
+			last_release
+		});
+
+		// Push a 500-event burst ending in button release while the consumer is stalled.
+		const BTN_A: u32 = 0x1000;
+		let start = Instant::now();
+		for i in 0..499i16 {
+			queue.push(
+				InputEvent::GamepadUpdate(make_gamepad_update(0, 0b1, BTN_A, i)),
+				fb_tx.clone(),
+			);
 		}
+		queue.push(
+			InputEvent::GamepadUpdate(make_gamepad_update(0, 0b1, 0, 499)),
+			fb_tx.clone(),
+		);
+		let push_elapsed = start.elapsed();
+		queue.close();
 
-		let local = tokio::task::LocalSet::new();
-		local
-			.run_until(async {
-				let timer_handle = tokio::task::spawn_local(run_timer_task(Arc::clone(&gamepads), Arc::clone(&wake)));
-				tokio::task::yield_now().await;
+		assert!(
+			push_elapsed < Duration::from_millis(10),
+			"pushing 500 gamepad updates during a 50ms consumer stall took {push_elapsed:?}; expected non-blocking dispatch"
+		);
 
-				let start = Instant::now();
-				{
-					let mut guard = gamepads.lock().await;
-					guard[0].as_mut().unwrap().apply_buttons(BACK_FLAG, start);
-				}
-
-				// Wait for the activation rumble pulse (intensity > 0).
-				let cmd = tokio::time::timeout(Duration::from_millis(200), fb_rx.recv())
-					.await
-					.expect("timed out waiting for hold-to-Home rumble")
-					.expect("feedback channel closed");
-				let activation_elapsed = start.elapsed();
-				assert!(
-					matches!(cmd, FeedbackCommand::Rumble(ref r) if r.low_frequency > 0 && r.high_frequency > 0),
-					"expected non-zero rumble pulse, got {cmd:?}"
-				);
-				assert!(
-					activation_elapsed >= Duration::from_millis(25),
-					"activated too early: {activation_elapsed:?}"
-				);
-
-				{
-					let guard = gamepads.lock().await;
-					let pressed = guard[0].as_ref().unwrap().gamepad.pressed.load(Ordering::Relaxed);
-					assert_eq!(pressed, SPECIAL_FLAG, "Home/Guide button should be pressed");
-				}
-
-				// Wait for the rumble turn-off command (0, 0).
-				let off_cmd = tokio::time::timeout(Duration::from_millis(200), fb_rx.recv())
-					.await
-					.expect("timed out waiting for rumble off")
-					.expect("feedback channel closed");
-				assert!(
-					matches!(off_cmd, FeedbackCommand::Rumble(ref r) if r.low_frequency == 0 && r.high_frequency == 0),
-					"expected rumble off (0, 0), got {off_cmd:?}"
-				);
-
-				timer_handle.abort();
-			})
-			.await;
+		let final_state = consumer.await.unwrap();
+		assert_eq!(
+			final_state,
+			Some((0, 499)),
+			"consumer must observe the final button release after unblocking"
+		);
 	}
 }
