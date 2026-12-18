@@ -1,0 +1,107 @@
+name: Transport Benchmark
+
+on:
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "src/session/stream/video/**"
+      - "tools/src/bin/bench_transport.rs"
+      - "tools/verification/bench_ab.py"
+      - ".github/workflows/bench-transport*.yaml"
+  workflow_dispatch:
+    inputs:
+      pairs:
+        description: "Interleaved A/B pairs per preset"
+        default: "5"
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: Loopback A/B Transport Benchmark
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          path: head
+          persist-credentials: false
+
+      - name: Checkout base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        uses: ./head/.github/actions/install-dependencies
+
+      - name: Build head transport benchmark binary
+        working-directory: head
+        run: cargo build --release -p moonshine-tools --bin moonshine-bench-transport
+
+      - name: Build base transport benchmark binary
+        working-directory: base
+        run: |
+          if [ -f tools/src/bin/bench_transport.rs ]; then
+            cargo build --release -p moonshine-tools --bin moonshine-bench-transport
+          else
+            echo "Base commit does not have moonshine-bench-transport yet; skipping A/B against base."
+          fi
+
+      - name: Tune loopback UDP socket buffers
+        run: sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
+
+      - name: Run interleaved A/B benchmark
+        id: bench
+        run: |
+          PAIRS="${{ inputs.pairs || '5' }}"
+          HEAD_BIN="$PWD/head/target/release/moonshine-bench-transport"
+          BASE_BIN="$PWD/base/target/release/moonshine-bench-transport"
+          mkdir -p bench-artifact
+
+          if [ -x "$BASE_BIN" ]; then
+            python3 head/tools/verification/bench_ab.py \
+              --base-bin "$BASE_BIN" \
+              --head-bin "$HEAD_BIN" \
+              --pairs "$PAIRS" \
+              --presets "4k60,1440p120" \
+              --base-sha "${{ github.event.pull_request.base.sha || github.sha }}" \
+              --head-sha "${{ github.event.pull_request.head.sha || github.sha }}" \
+              --markdown-out bench-artifact/comment.md \
+              --json-out bench-artifact/results.json
+          else
+            # First-time bootstrap PR: run head against itself to verify harness & integrity.
+            python3 head/tools/verification/bench_ab.py \
+              --base-bin "$HEAD_BIN" \
+              --head-bin "$HEAD_BIN" \
+              --pairs 3 \
+              --presets "4k60,1440p120" \
+              --base-sha "${{ github.event.pull_request.head.sha || github.sha }}" \
+              --head-sha "${{ github.event.pull_request.head.sha || github.sha }}" \
+              --markdown-out bench-artifact/comment.md \
+              --json-out bench-artifact/results.json
+          fi
+
+          cat bench-artifact/comment.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "${{ github.event.pull_request.number }}" ]; then
+            echo "${{ github.event.pull_request.number }}" > bench-artifact/pr-number.txt
+          fi
+
+      - name: Upload benchmark comment artifact
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: transport-bench-comment
+          path: bench-artifact/
+          retention-days: 7

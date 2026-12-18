@@ -17,9 +17,9 @@ const NV_VIDEO_PACKET_SIZE: usize = 16;
 const RTP_HEADER_SIZE: usize = 12;
 const PADDING_SIZE: usize = 4;
 /// Byte offset where the NvVideoPacket starts within a shard.
-const NV_PACKET_OFFSET: usize = RTP_HEADER_SIZE + PADDING_SIZE;
+pub(crate) const NV_PACKET_OFFSET: usize = RTP_HEADER_SIZE + PADDING_SIZE;
 /// Byte offset where the payload starts within a shard.
-const PAYLOAD_OFFSET: usize = NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE;
+pub(crate) const PAYLOAD_OFFSET: usize = NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE;
 
 /// Size of the per-shard encryption prefix: iv(12) + frameNumber(4) + tag(16).
 const ENC_PREFIX_SIZE: usize = 12 + 4 + 16;
