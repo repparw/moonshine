@@ -156,13 +156,14 @@ struct StatsSummary {
 	fps: f64,
 	mbps: f64,
 	total: LatencyDistribution,
+	fence_wait: LatencyDistribution,
+	dmabuf_import: LatencyDistribution,
 	submit: LatencyDistribution,
 	encode_wait: LatencyDistribution,
 	gpu_encode: Option<LatencyDistribution>,
 	bitstream_ready: Option<LatencyDistribution>,
 	gpu_timing_samples: usize,
 	avg_channel_wait_us: f64,
-	avg_import_us: f64,
 	avg_convert_us: f64,
 	avg_consumer_queue_us: f64,
 	avg_packetize_us: f64,
@@ -173,7 +174,8 @@ struct StatsSummary {
 impl StatsSummary {
 	fn avg_accounted_us(&self) -> f64 {
 		self.avg_channel_wait_us
-			+ self.avg_import_us
+			+ self.fence_wait.avg_us
+			+ self.dmabuf_import.avg_us
 			+ self.avg_convert_us
 			+ self.submit.avg_us
 			+ self.encode_wait.avg_us
@@ -213,7 +215,8 @@ struct StatsAccumulator {
 	count: u64,
 	total_us: u128,
 	channel_wait_us: u128,
-	import_us: u128,
+	fence_wait_us: u128,
+	dmabuf_import_us: u128,
 	convert_us: u128,
 	submit_us: u128,
 	consumer_queue_us: u128,
@@ -221,6 +224,8 @@ struct StatsAccumulator {
 	packetize_us: u128,
 	send_us: u128,
 	total_samples_us: Vec<u64>,
+	fence_wait_samples_us: Vec<u64>,
+	dmabuf_import_samples_us: Vec<u64>,
 	submit_samples_us: Vec<u64>,
 	encode_wait_samples_us: Vec<u64>,
 	gpu_encode_samples_us: Vec<u64>,
@@ -238,7 +243,8 @@ impl StatsAccumulator {
 			count: 0,
 			total_us: 0,
 			channel_wait_us: 0,
-			import_us: 0,
+			fence_wait_us: 0,
+			dmabuf_import_us: 0,
 			convert_us: 0,
 			submit_us: 0,
 			consumer_queue_us: 0,
@@ -246,6 +252,8 @@ impl StatsAccumulator {
 			packetize_us: 0,
 			send_us: 0,
 			total_samples_us: Vec::new(),
+			fence_wait_samples_us: Vec::new(),
+			dmabuf_import_samples_us: Vec::new(),
 			submit_samples_us: Vec::new(),
 			encode_wait_samples_us: Vec::new(),
 			gpu_encode_samples_us: Vec::new(),
@@ -265,11 +273,14 @@ impl StatsAccumulator {
 		}
 		self.count += 1;
 		let total = stats.total.as_micros() as u64;
+		let fence_wait = stats.fence_wait.as_micros() as u64;
+		let dmabuf_import = stats.dmabuf_import.as_micros() as u64;
 		let submit = stats.submit.as_micros() as u64;
 		let encode_wait = stats.encode_wait.as_micros() as u64;
 		self.total_us += total as u128;
 		self.channel_wait_us += stats.channel_wait.as_micros();
-		self.import_us += stats.import.as_micros();
+		self.fence_wait_us += fence_wait as u128;
+		self.dmabuf_import_us += dmabuf_import as u128;
 		self.convert_us += stats.convert.as_micros();
 		self.submit_us += submit as u128;
 		self.consumer_queue_us += stats.consumer_queue.as_micros();
@@ -277,6 +288,8 @@ impl StatsAccumulator {
 		self.packetize_us += stats.packetize.as_micros();
 		self.send_us += stats.send.as_micros();
 		self.total_samples_us.push(total);
+		self.fence_wait_samples_us.push(fence_wait);
+		self.dmabuf_import_samples_us.push(dmabuf_import);
 		self.submit_samples_us.push(submit);
 		self.encode_wait_samples_us.push(encode_wait);
 		if let Some(gpu_encode) = stats.gpu_encode {
@@ -312,6 +325,8 @@ impl StatsAccumulator {
 			fps,
 			mbps,
 			total: LatencyDistribution::new(self.total_us, &self.total_samples_us),
+			fence_wait: LatencyDistribution::new(self.fence_wait_us, &self.fence_wait_samples_us),
+			dmabuf_import: LatencyDistribution::new(self.dmabuf_import_us, &self.dmabuf_import_samples_us),
 			submit: LatencyDistribution::new(self.submit_us, &self.submit_samples_us),
 			encode_wait: LatencyDistribution::new(self.encode_wait_us, &self.encode_wait_samples_us),
 			gpu_encode: (!self.gpu_encode_samples_us.is_empty()).then(|| {
@@ -328,7 +343,6 @@ impl StatsAccumulator {
 			}),
 			gpu_timing_samples: self.gpu_encode_samples_us.len(),
 			avg_channel_wait_us: self.channel_wait_us as f64 / self.count as f64,
-			avg_import_us: self.import_us as f64 / self.count as f64,
 			avg_convert_us: self.convert_us as f64 / self.count as f64,
 			avg_consumer_queue_us: self.consumer_queue_us as f64 / self.count as f64,
 			avg_packetize_us: self.packetize_us as f64 / self.count as f64,
@@ -360,6 +374,30 @@ impl StatsAccumulator {
 			summary.total.p99_us
 		);
 		tracing::info!(
+			"  fence_wait: avg={avg_fence_wait:.0}us  min={}us  max={}us",
+			summary.fence_wait.min_us,
+			summary.fence_wait.max_us,
+			avg_fence_wait = summary.fence_wait.avg_us
+		);
+		tracing::info!(
+			"            p50={}us  p95={}us  p99={}us",
+			summary.fence_wait.p50_us,
+			summary.fence_wait.p95_us,
+			summary.fence_wait.p99_us
+		);
+		tracing::info!(
+			"  dmabuf_import: avg={avg_dmabuf_import:.0}us  min={}us  max={}us",
+			summary.dmabuf_import.min_us,
+			summary.dmabuf_import.max_us,
+			avg_dmabuf_import = summary.dmabuf_import.avg_us
+		);
+		tracing::info!(
+			"            p50={}us  p95={}us  p99={}us",
+			summary.dmabuf_import.p50_us,
+			summary.dmabuf_import.p95_us,
+			summary.dmabuf_import.p99_us
+		);
+		tracing::info!(
 			"  submit:   avg={avg_submit:.0}us  min={}us  max={}us",
 			summary.submit.min_us,
 			summary.submit.max_us,
@@ -385,22 +423,25 @@ impl StatsAccumulator {
 		);
 		if let (Some(gpu), Some(ready)) = (&summary.gpu_encode, &summary.bitstream_ready) {
 			tracing::info!(
-				"  gpu_encode: samples={} avg={:.0}us p50={}us p95={}us; bitstream_ready: avg={:.0}us p50={}us p95={}us",
+				"  gpu_encode: samples={} avg={:.0}us p50={}us p95={}us p99={}us; bitstream_ready: avg={:.0}us p50={}us p95={}us p99={}us",
 				summary.gpu_timing_samples,
 				gpu.avg_us,
 				gpu.p50_us,
 				gpu.p95_us,
+				gpu.p99_us,
 				ready.avg_us,
 				ready.p50_us,
-				ready.p95_us
+				ready.p95_us,
+				ready.p99_us
 			);
 		} else {
 			tracing::info!("  gpu_encode/bitstream_ready: unavailable (0 GPU timestamp samples)");
 		}
 		tracing::info!(
-			"  avg breakdown: ch_wait={avg_channel_wait:.0}us  import={avg_import:.0}us  convert={avg_convert:.0}us  submit={avg_submit:.0}us  enc_wait={avg_encode_wait:.0}us  pkt={avg_packetize:.0}us  send={avg_send:.0}us",
+			"  avg breakdown: ch_wait={avg_channel_wait:.0}us  fence_wait={avg_fence_wait:.0}us  dmabuf_import={avg_dmabuf_import:.0}us  convert={avg_convert:.0}us  submit={avg_submit:.0}us  enc_wait={avg_encode_wait:.0}us  pkt={avg_packetize:.0}us  send={avg_send:.0}us",
 			avg_channel_wait = summary.avg_channel_wait_us,
-			avg_import = summary.avg_import_us,
+			avg_fence_wait = summary.fence_wait.avg_us,
+			avg_dmabuf_import = summary.dmabuf_import.avg_us,
 			avg_convert = summary.avg_convert_us,
 			avg_submit = summary.submit.avg_us,
 			avg_encode_wait = summary.encode_wait.avg_us,
@@ -698,10 +739,11 @@ async fn run_benchmark(
 						if Instant::now() >= warmup_deadline {
 							if args.verbose {
 								tracing::info!(
-									"frame: total={}us ch_wait={}us import={}us convert={}us submit={}us queue={}us enc_wait={}us pkt={}us send={}us {} {}b",
+									"frame: total={}us ch_wait={}us fence_wait={}us dmabuf_import={}us convert={}us submit={}us queue={}us enc_wait={}us pkt={}us send={}us {} {}b",
 									stats.total.as_micros(),
 									stats.channel_wait.as_micros(),
-									stats.import.as_micros(),
+									stats.fence_wait.as_micros(),
+									stats.dmabuf_import.as_micros(),
 									stats.convert.as_micros(),
 									stats.submit.as_micros(),
 									stats.consumer_queue.as_micros(),
@@ -886,12 +928,13 @@ fn print_matrix_summary(reports: &[MatrixReport]) {
 		"Average pipeline breakdown (us/frame): additive stages; delta = total - accounted; queue_diag is included in enc_wait"
 	);
 	tracing::info!(
-		"  {:<8} {:<10} {:>6} {:<5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>8} {:>8} {:>6}",
+		"  {:<8} {:<10} {:>6} {:<5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>8} {:>8} {:>6}",
 		"label",
 		"resolution",
 		"target",
 		"codec",
 		"ch_wait",
+		"fence",
 		"import",
 		"convert",
 		"submit",
@@ -906,13 +949,14 @@ fn print_matrix_summary(reports: &[MatrixReport]) {
 	for report in reports {
 		if let MatrixStatus::Ok(Some(summary)) | MatrixStatus::Interrupted(Some(summary)) = &report.status {
 			tracing::info!(
-				"  {:<8} {:<10} {:>6} {:<5} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>10.0} {:>8.0} {:>8.0} {:>6}",
+				"  {:<8} {:<10} {:>6} {:<5} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>10.0} {:>8.0} {:>8.0} {:>6}",
 				report.resolution_label,
 				report.resolution,
 				report.target_fps,
 				report.codec,
 				summary.avg_channel_wait_us,
-				summary.avg_import_us,
+				summary.fence_wait.avg_us,
+				summary.dmabuf_import.avg_us,
 				summary.avg_convert_us,
 				summary.submit.avg_us,
 				summary.encode_wait.avg_us,
@@ -939,7 +983,8 @@ mod timing_tests {
 	fn frame(gpu_encode: Option<Duration>, bitstream_ready: Option<Duration>) -> FrameStats {
 		FrameStats {
 			channel_wait: Duration::ZERO,
-			import: Duration::ZERO,
+			fence_wait: Duration::ZERO,
+			dmabuf_import: Duration::ZERO,
 			convert: Duration::ZERO,
 			submit: Duration::ZERO,
 			consumer_queue: Duration::ZERO,
@@ -1001,5 +1046,23 @@ mod timing_tests {
 		assert_eq!(gpu.avg_us, 1400.0);
 		let ready = summary.bitstream_ready.expect("one bitstream timing sample");
 		assert_eq!(ready.p50_us, 2700);
+	}
+
+	#[test]
+	fn fence_wait_and_dmabuf_import_percentiles_are_recorded() {
+		let mut accumulator = StatsAccumulator::new();
+		for i in 1..=100u64 {
+			let mut f = frame(None, None);
+			f.fence_wait = Duration::from_micros(i * 10);
+			f.dmabuf_import = Duration::from_micros(i * 2);
+			accumulator.add(&f);
+		}
+		let summary = accumulator.summary().expect("100 frames recorded");
+		assert_eq!(summary.fence_wait.p50_us, 500);
+		assert_eq!(summary.fence_wait.p95_us, 950);
+		assert_eq!(summary.fence_wait.p99_us, 990);
+		assert_eq!(summary.dmabuf_import.p50_us, 100);
+		assert_eq!(summary.dmabuf_import.p95_us, 190);
+		assert_eq!(summary.dmabuf_import.p99_us, 198);
 	}
 }

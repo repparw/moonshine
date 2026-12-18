@@ -30,11 +30,12 @@ use crate::session::stream::video::{
 };
 
 pub(crate) use dmabuf::KcmpProbe;
-use dmabuf::{DmaBufImporter, DmaBufPlane};
+use dmabuf::{CachedImport, DmaBufImporter, DmaBufPlane};
 
 use pixelforge::{
-	ChromaFormat, Codec, ColorRange, ColorSpec, EncodeConfig, EncodeFuture, Encoder, EncoderTuningMode, Frame,
-	PixelForgeError, RateControl, RgbFormat, RgbSource, Source, StreamColor, VideoContext, VideoContextBuilder,
+	ChromaFormat, Codec, ColorRange, ColorSpec, Conversion, DmaBufFormat, EncodeConfig, EncodeFuture, Encoder,
+	EncoderTuningMode, Frame, PixelForgeError, RateControl, RgbFormat, RgbSource, Source, StreamColor, VideoContext,
+	VideoContextBuilder,
 };
 
 /// Maximum number of frames in flight (submitted to the encoder but not yet
@@ -111,6 +112,69 @@ fn frame_colors(frame: FrameColorSpace, full_range: bool) -> (ColorSpec, StreamC
 	}
 }
 
+/// Normalize a DRM fourcc for `pixelforge::Encoder::import`.
+///
+/// `pixelforge::encoder::external::vk_format_of` accepts `ABGR16161616F` (`AB4H`)
+/// for FP16 but not the `X`-variant `XBGR16161616F` (`XB4H`) that NVIDIA's
+/// Wayland WSI emits for scRGB swapchains. Map each fourcc to the matching
+/// fourcc `pixelforge` recognizes (consistent with [`drm_fourcc_to_input`]).
+fn drm_fourcc_for_pixelforge(fourcc: u32) -> u32 {
+	use pixelforge::encoder::external::drm_format;
+	match fourcc {
+		drm_format::ABGR8888 | drm_format::XBGR8888 => fourcc,
+		drm_format::ABGR2101010 | drm_format::XBGR2101010 => fourcc,
+		drm_format::ABGR16161616F | 0x48344258 => drm_format::ABGR16161616F,
+		drm_format::ARGB8888 | drm_format::XRGB8888 => fourcc,
+		_ => drm_format::XRGB8888,
+	}
+}
+
+/// Order an encoder's importable DRM modifiers with `zero_copy` modifiers first.
+///
+/// Offering `zero_copy` modifiers ahead of copy-fallback modifiers ensures
+/// `Encoder::import` selects `Access::Encode` (or `Access::Sample` under
+/// `Conversion::Shader`) whenever hardware supports it.
+fn prioritized_dmabuf_modifiers(format: &DmaBufFormat) -> Vec<u64> {
+	let mut modifiers = Vec::with_capacity(format.modifiers.len());
+	modifiers.extend(
+		format
+			.modifiers
+			.iter()
+			.filter(|m| m.importable && m.zero_copy)
+			.map(|m| m.modifier),
+	);
+	modifiers.extend(
+		format
+			.modifiers
+			.iter()
+			.filter(|m| m.importable && !m.zero_copy)
+			.map(|m| m.modifier),
+	);
+	modifiers
+}
+
+/// Query and log the encoder's supported DMA-BUF modifiers, highlighting
+/// zero-copy modifiers so modifier negotiation is visible in diagnostics.
+fn log_encoder_dmabuf_format(encoder: &Encoder) {
+	match encoder.dmabuf_format() {
+		Ok(format) => {
+			let prioritized = prioritized_dmabuf_modifiers(&format);
+			let zero_copy_count = format.modifiers.iter().filter(|m| m.importable && m.zero_copy).count();
+			tracing::debug!(
+				drm_format = format_args!("{:#x}", format.format),
+				vk_format = ?format.vk_format,
+				conversion = ?encoder.conversion(),
+				zero_copy_modifiers = zero_copy_count,
+				total_importable_modifiers = prioritized.len(),
+				"Encoder DMA-BUF format capabilities"
+			);
+		},
+		Err(e) => {
+			tracing::debug!("Encoder DMA-BUF format query unavailable: {e}");
+		},
+	}
+}
+
 /// Whether the encoder currently writes an HDR10 stream.
 fn is_hdr(encoder: &Encoder) -> bool {
 	matches!(encoder.config().color, StreamColor::Hdr10 { .. })
@@ -121,7 +185,8 @@ pub(crate) struct VideoPipeline {}
 /// A single frame's latency breakdown for periodic summary reporting.
 struct LatencySample {
 	channel_wait: std::time::Duration,
-	import: std::time::Duration,
+	fence_wait: std::time::Duration,
+	dmabuf_import: std::time::Duration,
 	convert: std::time::Duration,
 	submit: std::time::Duration,
 	consumer_queue: std::time::Duration,
@@ -155,8 +220,11 @@ fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) 
 	let mut channel: Vec<u64> = samples.iter().map(|s| s.channel_wait.as_micros() as u64).collect();
 	channel.sort_unstable();
 
-	let mut imports: Vec<u64> = samples.iter().map(|s| s.import.as_micros() as u64).collect();
-	imports.sort_unstable();
+	let mut fence_waits: Vec<u64> = samples.iter().map(|s| s.fence_wait.as_micros() as u64).collect();
+	fence_waits.sort_unstable();
+
+	let mut dmabuf_imports: Vec<u64> = samples.iter().map(|s| s.dmabuf_import.as_micros() as u64).collect();
+	dmabuf_imports.sort_unstable();
 
 	let mut converts: Vec<u64> = samples.iter().map(|s| s.convert.as_micros() as u64).collect();
 	converts.sort_unstable();
@@ -194,8 +262,10 @@ fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) 
 	let p99 = |v: &[u64]| v[(v.len() as f64 * 0.99) as usize];
 	let gpu_encode_p50_us = (!gpu_encodes.is_empty()).then(|| p50(&gpu_encodes));
 	let gpu_encode_p95_us = (!gpu_encodes.is_empty()).then(|| p95(&gpu_encodes));
+	let gpu_encode_p99_us = (!gpu_encodes.is_empty()).then(|| p99(&gpu_encodes));
 	let bitstream_ready_p50_us = (!bitstream_readies.is_empty()).then(|| p50(&bitstream_readies));
 	let bitstream_ready_p95_us = (!bitstream_readies.is_empty()).then(|| p95(&bitstream_readies));
+	let bitstream_ready_p99_us = (!bitstream_readies.is_empty()).then(|| p99(&bitstream_readies));
 
 	tracing::debug!(
 		frames = n,
@@ -208,7 +278,12 @@ fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) 
 		channel_p50_us = p50(&channel),
 		channel_p95_us = p95(&channel),
 		channel_p99_us = p99(&channel),
-		import_p50_us = p50(&imports),
+		fence_wait_p50_us = p50(&fence_waits),
+		fence_wait_p95_us = p95(&fence_waits),
+		fence_wait_p99_us = p99(&fence_waits),
+		dmabuf_import_p50_us = p50(&dmabuf_imports),
+		dmabuf_import_p95_us = p95(&dmabuf_imports),
+		dmabuf_import_p99_us = p99(&dmabuf_imports),
 		convert_p50_us = p50(&converts),
 		convert_p95_us = p95(&converts),
 		convert_p99_us = p99(&converts),
@@ -224,8 +299,10 @@ fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) 
 		gpu_timing_samples = gpu_encodes.len(),
 		gpu_encode_p50_us = ?gpu_encode_p50_us,
 		gpu_encode_p95_us = ?gpu_encode_p95_us,
+		gpu_encode_p99_us = ?gpu_encode_p99_us,
 		bitstream_ready_p50_us = ?bitstream_ready_p50_us,
 		bitstream_ready_p95_us = ?bitstream_ready_p95_us,
+		bitstream_ready_p99_us = ?bitstream_ready_p99_us,
 		packetize_p50_us = p50(&packetizes),
 		send_p50_us = p50(&sends),
 		send_p95_us = p95(&sends),
@@ -246,7 +323,8 @@ struct FrameContext {
 	sequence: Option<u64>,
 	/// Pre-encode latency breakdown measured on the encoding thread.
 	channel_wait: std::time::Duration,
-	import: std::time::Duration,
+	fence_wait: std::time::Duration,
+	dmabuf_import: std::time::Duration,
 	convert: std::time::Duration,
 	/// Time spent in the `submit` call.
 	submit: std::time::Duration,
@@ -265,7 +343,7 @@ enum ConsumerMessage {
 	/// A submitted frame's context together with the [`EncodeFuture`] that
 	/// resolves with its encoded packet. Awaiting the future yields the packet
 	/// for exactly this frame, so context and packet are paired by construction.
-	Frame(FrameContext, EncodeFuture),
+	Frame(Box<FrameContext>, EncodeFuture),
 	/// Reset the RTP/frame counters (client reconnect/resume), so subsequent
 	/// packets restart from frame 1. Ordered with `Frame` messages so it takes
 	/// effect before any frame submitted after the reset. Carries the reset's
@@ -483,7 +561,8 @@ async fn run_packet_consumer(
 			tracing::warn!(
 				total_us = total.as_micros() as u64,
 				channel_us = frame_context.channel_wait.as_micros() as u64,
-				import_us = frame_context.import.as_micros() as u64,
+				fence_wait_us = frame_context.fence_wait.as_micros() as u64,
+				dmabuf_import_us = frame_context.dmabuf_import.as_micros() as u64,
 				convert_us = frame_context.convert.as_micros() as u64,
 				submit_us = frame_context.submit.as_micros() as u64,
 				consumer_queue_us = consumer_queue_dur.as_micros() as u64,
@@ -500,7 +579,8 @@ async fn run_packet_consumer(
 
 		latency_samples.push(LatencySample {
 			channel_wait: frame_context.channel_wait,
-			import: frame_context.import,
+			fence_wait: frame_context.fence_wait,
+			dmabuf_import: frame_context.dmabuf_import,
 			convert: frame_context.convert,
 			submit: frame_context.submit,
 			consumer_queue: consumer_queue_dur,
@@ -516,7 +596,8 @@ async fn run_packet_consumer(
 
 		let _ = stats_tx.send(FrameStats {
 			channel_wait: frame_context.channel_wait,
-			import: frame_context.import,
+			fence_wait: frame_context.fence_wait,
+			dmabuf_import: frame_context.dmabuf_import,
 			convert: frame_context.convert,
 			submit: frame_context.submit,
 			consumer_queue: consumer_queue_dur,
@@ -806,6 +887,25 @@ impl VideoPipelineInner {
 		// DMA-BUF importer for zero-copy capture (initialized on first DMA-BUF frame).
 		let mut dmabuf_importer: Option<DmaBufImporter> = None;
 
+		// Log the initial encoder DMA-BUF capabilities (zero-copy vs copy modifiers).
+		log_encoder_dmabuf_format(&encoder);
+
+		// Monotonic generation incremented whenever `encoder.reconfigure` changes
+		// the encoder's source or conversion, invalidating cached `DmaBufImage`s.
+		let mut encoder_generation: u64 = 0;
+
+		// Whether GPU-side `Frame::wait_sync_file` is supported on this device.
+		// Starts true; falls back to CPU `fence::wait_sync_file` only if the
+		// device lacks `VK_KHR_external_semaphore_fd`.
+		let mut gpu_sync_file_supported = true;
+
+		// When the last frame was encoded directly from a DMA-BUF (`Access::Encode`),
+		// `encoder.repeat()` cannot repeat it because the encoder's internal input
+		// image was bypassed. Keep the last frame and its `DmaBufImage` pinned until
+		// the next frame is submitted (or the encoder reconfigures) so IDR repeat
+		// requests on a static screen can re-submit it safely without races.
+		let mut last_zero_copy_frame: Option<(ferriscope::Frame, Arc<CachedImport>)> = None;
+
 		// Whether at least one frame has been encoded (for IDR re-encode).
 		let mut has_encoded = false;
 
@@ -913,7 +1013,12 @@ impl VideoPipelineInner {
 						tracing::debug!("Re-encoding last frame for IDR request (no re-import)");
 						// Use current time as created_at for the re-encoded IDR (no actual frame).
 						let now = std::time::Instant::now();
-						match encoder.repeat() {
+						let repeat_result = if let Some((_, ref last_import)) = last_zero_copy_frame {
+							encoder.submit(Frame::external(last_import.image()))
+						} else {
+							encoder.repeat()
+						};
+						match repeat_result {
 							Ok(future) => {
 								let submitted_at = std::time::Instant::now();
 								let inject_hdr = is_hdr(&encoder);
@@ -921,7 +1026,8 @@ impl VideoPipelineInner {
 									created_at: now,
 									sequence: None,
 									channel_wait: std::time::Duration::ZERO,
-									import: std::time::Duration::ZERO,
+									fence_wait: std::time::Duration::ZERO,
+									dmabuf_import: std::time::Duration::ZERO,
 									convert: std::time::Duration::ZERO,
 									submit: submitted_at.duration_since(now),
 									submitted_at,
@@ -932,7 +1038,13 @@ impl VideoPipelineInner {
 								// it or the consumer drops it.
 								in_flight.fetch_add(1, Ordering::Relaxed);
 								submitted_count += 1;
-								let _ = frame_ctx_tx.blocking_send(ConsumerMessage::Frame(frame_context, future));
+								let _ =
+									frame_ctx_tx.blocking_send(ConsumerMessage::Frame(Box::new(frame_context), future));
+								if let Some((_, ref last_import)) = last_zero_copy_frame
+									&& let Err(e) = last_import.wait_released()
+								{
+									tracing::warn!("Failed to wait for the encoder to read repeated frame: {e}");
+								}
 							},
 							Err(PixelForgeError::DeviceLost) => {
 								return Err("Failed to re-encode frame for IDR request: the GPU was lost".to_string());
@@ -953,7 +1065,7 @@ impl VideoPipelineInner {
 				},
 			};
 
-			if let Some(frame) = received_frame {
+			if let Some(mut frame) = received_frame {
 				// Drop-to-catch-up: if the consumer (packetize/network-send) is too
 				// far behind, skip this capture *before* encoding it so the stream
 				// stays realtime instead of accumulating latency. Dropping pre-encode
@@ -985,95 +1097,91 @@ impl VideoPipelineInner {
 				let t1_received = std::time::Instant::now();
 
 				// ferriscope only delivers DMA-BUF frames to embedders.
-				let ferriscope::FrameData::DmaBuf(dmabuf_frame) = &frame.data;
-				let dmabuf = &dmabuf_frame.dmabuf;
-				let fourcc = dmabuf.format().code as u32;
-				let modifier = u64::from(dmabuf.format().modifier);
-				let (width, height) = (dmabuf.width(), dmabuf.height());
+				let (fourcc, width, height, plane_count, planes_buf, acquire_fence) = {
+					let ferriscope::FrameData::DmaBuf(dmabuf_frame) = &mut frame.data;
+					let acquire_fence = dmabuf_frame.acquire_fence.take();
+					let dmabuf = &dmabuf_frame.dmabuf;
+					let fourcc = dmabuf.format().code as u32;
+					let modifier = u64::from(dmabuf.format().modifier);
+					let (width, height) = (dmabuf.width(), dmabuf.height());
+
+					tracing::trace!(
+						"Received frame: format=0x{fourcc:08X}, modifier={modifier:#x}, {width}x{height}, planes={}",
+						dmabuf.num_planes()
+					);
+
+					// The planes borrow the frame's fds, which stay open until the
+					// frame is dropped.
+					let mut planes_buf = [DmaBufPlane {
+						fd: 0,
+						offset: 0,
+						stride: 0,
+						modifier: 0,
+					}; 4];
+					let mut plane_count = 0;
+					for ((fd, offset), stride) in dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides()).take(4) {
+						planes_buf[plane_count] = DmaBufPlane {
+							fd: fd.as_raw_fd(),
+							offset,
+							stride,
+							modifier,
+						};
+						plane_count += 1;
+					}
+					(fourcc, width, height, plane_count, planes_buf, acquire_fence)
+				};
 				let captured_at = frame.info.captured_at;
 				let sequence = frame.info.sequence;
-
-				tracing::trace!(
-					"Received frame: format=0x{fourcc:08X}, modifier={modifier:#x}, {width}x{height}, planes={}",
-					dmabuf.num_planes()
-				);
-
-				let importer = match &mut dmabuf_importer {
-					Some(imp) => imp,
-					None => match DmaBufImporter::new(context.clone()) {
-						Ok(imp) => {
-							dmabuf_importer = Some(imp);
-							dmabuf_importer.as_mut().unwrap()
-						},
-						Err(e) => {
-							tracing::warn!("Failed to create DMA-BUF importer: {e}");
-							continue;
-						},
-					},
-				};
-
-				// Wait for the compositor's render to finish before reading the
-				// buffer. `None` means it already had.
-				if let Some(fence) = &dmabuf_frame.acquire_fence
-					&& let Err(e) = fence::wait_sync_file(fence.as_fd(), fence::FENCE_TIMEOUT)
-				{
-					tracing::warn!("Dropping frame: {e}");
+				let planes = &planes_buf[..plane_count];
+				if planes.is_empty() {
+					tracing::warn!("Dropping frame with no DMA-BUF planes");
 					continue;
 				}
 
-				// The planes borrow the frame's fds, which stay open until the
-				// frame is dropped.
-				let mut planes_buf = [DmaBufPlane {
-					fd: 0,
-					offset: 0,
-					stride: 0,
-					modifier: 0,
-				}; 4];
-				let mut plane_count = 0;
-				for ((fd, offset), stride) in dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides()).take(4) {
-					planes_buf[plane_count] = DmaBufPlane {
-						fd: fd.as_raw_fd(),
-						offset,
-						stride,
-						modifier,
-					};
-					plane_count += 1;
-				}
-				let planes = &planes_buf[..plane_count];
-
-				// Determine Vulkan format and input format from the frame's DRM fourcc.
-				let (frame_input_format, import_vk_format) = drm_fourcc_to_input(fourcc);
-
-				// Import the DMA-BUF (reuses cached VkImage for known DMA-BUF fds).
-				// The `Arc` keeps the image alive while the encoder reads it.
-				let import = match importer.import_or_reuse(planes[0].fd, width, height, import_vk_format, planes) {
-					Ok(import) => import,
-					Err(e) => {
-						tracing::warn!("Failed to import DMA-BUF: {e}");
+				// Pass the compositor's acquire fence straight to the GPU via
+				// `Frame::wait_sync_file` on the hot path (zero CPU poll wait).
+				// Only fall back to CPU `poll(2)` if the device lacks
+				// `VK_KHR_external_semaphore_fd`.
+				let (gpu_acquire_fence, fence_wait) = if gpu_sync_file_supported {
+					(acquire_fence, std::time::Duration::ZERO)
+				} else if let Some(fence) = acquire_fence {
+					let t_fence_start = std::time::Instant::now();
+					if let Err(e) = fence::wait_sync_file(fence.as_fd(), fence::FENCE_TIMEOUT) {
+						tracing::warn!("Dropping frame: {e}");
 						continue;
-					},
+					}
+					(None, t_fence_start.elapsed())
+				} else {
+					(None, std::time::Duration::ZERO)
 				};
 
-				let t2_imported = std::time::Instant::now();
+				// Determine Vulkan format, pixelforge DRM fourcc, and input format.
+				let (frame_input_format, import_vk_format) = drm_fourcc_to_input(fourcc);
+				let import_drm_format = drm_fourcc_for_pixelforge(fourcc);
 
 				// Tell the encoder what this frame is, and what the stream says about
-				// it. Both can change between frames (the render path, or HDR content
-				// starting and stopping), and the encoder only does work when they do.
-				// In an HDR session, SDR frames are encoded as BT.709 and HDR frames as
-				// BT.2020+PQ, with dynamic VUI switching in the encoder. scRGB's and
-				// SDR's reference whites are pixelforge's per-source defaults (80 and
-				// 203 nits).
+				// it, BEFORE importing the DMA-BUF via `Encoder::import` so the
+				// imported `DmaBufImage` matches the encoder's current source format
+				// and conversion generation.
+				let t_reconfigure_start = std::time::Instant::now();
 				let (frame_source, stream_color) = match ctx.dynamic_range {
 					VideoDynamicRange::Sdr => session_colors(ctx.dynamic_range, ctx.full_range),
 					VideoDynamicRange::Hdr => frame_colors(color_space(&frame.info.colour), ctx.full_range),
 				};
 				let was_hdr = is_hdr(&encoder);
+				let prev_source = encoder.config().source;
+				let prev_conversion = encoder.conversion();
 				encoder
 					.reconfigure(
 						Source::Rgb(RgbSource::new(frame_input_format, frame_source)),
 						stream_color,
 					)
 					.map_err(|e| format!("Failed to reconfigure the encoder for the frame: {e}"))?;
+				if encoder.config().source != prev_source || encoder.conversion() != prev_conversion {
+					encoder_generation += 1;
+					last_zero_copy_frame = None;
+					log_encoder_dmabuf_format(&encoder);
+				}
 				if is_hdr(&encoder) != was_hdr {
 					tracing::debug!(
 						"Switched encoder to {stream_color:?} for a {frame_input_format:?} {frame_source:?} frame (conversion \
@@ -1113,17 +1221,63 @@ impl VideoPipelineInner {
 
 				// The colour conversion runs on the GPU as part of the submit below;
 				// `convert` covers telling the encoder what the frame is.
-				let t3_converted = std::time::Instant::now();
+				let convert_dur = t_reconfigure_start.elapsed();
 
-				// Encode the frame. This is asynchronous: it submits the conversion
-				// and the encode without blocking; the encoded packet is produced by
-				// the readback thread and handled by the consumer thread.
-				let encode_result = encoder.submit(Frame::image(import.source()));
+				let t_import_start = std::time::Instant::now();
+				let importer = match &mut dmabuf_importer {
+					Some(imp) => imp,
+					None => match DmaBufImporter::new(context.clone()) {
+						Ok(imp) => {
+							dmabuf_importer = Some(imp);
+							dmabuf_importer.as_mut().unwrap()
+						},
+						Err(e) => {
+							tracing::warn!("Failed to create DMA-BUF importer: {e}");
+							continue;
+						},
+					},
+				};
 
+				// Import the DMA-BUF via `Encoder::import` (reuses cached `DmaBufImage`
+				// for known DMA-BUF fds). The `Arc` keeps the image alive while the
+				// encoder reads it.
+				let import = match importer.import_or_reuse(
+					&encoder,
+					encoder_generation,
+					planes[0].fd,
+					width,
+					height,
+					import_drm_format,
+					import_vk_format,
+					planes,
+				) {
+					Ok(import) => import,
+					Err(e) => {
+						tracing::warn!("Failed to import DMA-BUF: {e}");
+						continue;
+					},
+				};
+				let dmabuf_import_dur = t_import_start.elapsed();
+
+				// Encode the frame via `Frame::external` (zero-copy `Access::Encode`
+				// when supported, falling back to `Access::Copy` / `Access::Sample`)
+				// and attach any `acquire_fence` for GPU-side waiting.
+				let t_submit_start = std::time::Instant::now();
+				let mut external_frame = Frame::external(import.image());
+				let had_gpu_fence = gpu_acquire_fence.is_some();
+				if let Some(fence) = gpu_acquire_fence {
+					external_frame = external_frame.wait_sync_file(fence);
+				}
+				let encode_result = encoder.submit(external_frame);
 				let t4_encoded = std::time::Instant::now();
 
 				match encode_result {
 					Ok(future) => {
+						// Release any previously pinned zero-copy frame slot now that a new
+						// frame has been submitted, keeping at most one slot pinned while
+						// waiting for the current frame.
+						last_zero_copy_frame = None;
+
 						// Hand this frame's context plus its packet future to the
 						// consumer thread, which awaits the future, injects HDR SEI if
 						// needed, packetizes and sends it, and records stats.
@@ -1132,9 +1286,10 @@ impl VideoPipelineInner {
 							created_at: captured_at,
 							sequence: Some(sequence),
 							channel_wait: t1_received.duration_since(captured_at),
-							import: t2_imported.duration_since(t1_received),
-							convert: t3_converted.duration_since(t2_imported),
-							submit: t4_encoded.duration_since(t3_converted),
+							fence_wait,
+							dmabuf_import: dmabuf_import_dur,
+							convert: convert_dur,
+							submit: t4_encoded.duration_since(t_submit_start),
 							submitted_at: t4_encoded,
 							inject_hdr,
 							hdr_metadata: last_hdr_state.metadata,
@@ -1144,18 +1299,26 @@ impl VideoPipelineInner {
 						in_flight.fetch_add(1, Ordering::Relaxed);
 						submitted_count += 1;
 						let consumer_gone = frame_ctx_tx
-							.blocking_send(ConsumerMessage::Frame(frame_context, future))
+							.blocking_send(ConsumerMessage::Frame(Box::new(frame_context), future))
 							.is_err();
 
 						// The encoder reads the frame after `submit` returns. Once it
 						// has, dropping the frame returns its buffer to the compositor.
 						// The encode itself is already queued, so this wait does not
-						// delay the frame; it is the colour conversion, well under a
-						// frame interval.
-						if let Err(e) = import.source().wait_released() {
+						// delay the frame.
+						if let Err(e) = import.wait_released() {
 							tracing::warn!("Failed to wait for the encoder to read a frame: {e}");
 						}
-						drop(frame);
+
+						// Direct DMA-BUF encodes (`Access::Encode`) do not populate the
+						// encoder's internal input image, so `encoder.repeat()` cannot
+						// repeat them. Keep this frame pinned until the next frame arrives
+						// so IDR repeat requests on a static screen can re-submit it.
+						if import.image().is_zero_copy() && encoder.conversion() != Conversion::Shader {
+							last_zero_copy_frame = Some((frame, import));
+						} else {
+							drop(frame);
+						}
 
 						if consumer_gone {
 							tracing::debug!("Packet consumer gone; stopping encoding loop.");
@@ -1164,6 +1327,12 @@ impl VideoPipelineInner {
 					},
 					Err(PixelForgeError::DeviceLost) => {
 						return Err("Failed to encode frame: the GPU was lost".to_string());
+					},
+					Err(PixelForgeError::NoSuitableDevice(msg)) if had_gpu_fence && msg.contains("sync_file") => {
+						tracing::warn!(
+							"GPU sync_file wait unavailable ({msg}); falling back to CPU poll(2) fence waits"
+						);
+						gpu_sync_file_supported = false;
 					},
 					Err(e) => tracing::warn!("Failed to encode frame: {e}"),
 				}
@@ -1175,6 +1344,9 @@ impl VideoPipelineInner {
 				has_encoded = true;
 			}
 		}
+
+		// Release any pinned zero-copy frame before draining the encoder.
+		drop(last_zero_copy_frame);
 
 		// Drain in-flight encodes (barrier so every packet reaches the channel),
 		// then stop the consumer and wait for it to send the remaining packets.
@@ -1248,5 +1420,79 @@ mod tests {
 		let (fmt, vk) = drm_fourcc_to_input(0xDEADBEEF);
 		assert_eq!(fmt, RgbFormat::BGRx);
 		assert_eq!(vk, vk::Format::B8G8R8A8_UNORM);
+	}
+
+	#[test]
+	fn drm_fourcc_for_pixelforge_maps_every_variant_to_recognized_vk_format() {
+		use super::drm_fourcc_for_pixelforge;
+		use pixelforge::encoder::external::vk_format_of;
+
+		for fourcc in [
+			ABGR8888,
+			XBGR8888,
+			ABGR2101010,
+			XBGR2101010,
+			ABGR16161616F,
+			XBGR16161616F,
+			0xDEADBEEF,
+		] {
+			let (_, expected_vk) = drm_fourcc_to_input(fourcc);
+			let normalized = drm_fourcc_for_pixelforge(fourcc);
+			assert_eq!(
+				vk_format_of(normalized),
+				Some(expected_vk),
+				"fourcc {fourcc:#x} normalized to {normalized:#x} must match {expected_vk:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn prioritized_dmabuf_modifiers_orders_zero_copy_before_fallback() {
+		use super::prioritized_dmabuf_modifiers;
+		use pixelforge::{DmaBufFormat, DmaBufModifier};
+
+		let format = DmaBufFormat {
+			format: ABGR8888,
+			vk_format: vk::Format::R8G8B8A8_UNORM,
+			modifiers: vec![
+				DmaBufModifier {
+					modifier: 0x10,
+					plane_count: 1,
+					zero_copy: false,
+					importable: true,
+					exportable: true,
+				},
+				DmaBufModifier {
+					modifier: 0x20,
+					plane_count: 1,
+					zero_copy: true,
+					importable: false,
+					exportable: true,
+				},
+				DmaBufModifier {
+					modifier: 0x30,
+					plane_count: 1,
+					zero_copy: true,
+					importable: true,
+					exportable: true,
+				},
+				DmaBufModifier {
+					modifier: 0x40,
+					plane_count: 2,
+					zero_copy: true,
+					importable: true,
+					exportable: false,
+				},
+				DmaBufModifier {
+					modifier: 0x50,
+					plane_count: 1,
+					zero_copy: false,
+					importable: true,
+					exportable: false,
+				},
+			],
+		};
+
+		assert_eq!(prioritized_dmabuf_modifiers(&format), vec![0x30, 0x40, 0x10, 0x50]);
 	}
 }

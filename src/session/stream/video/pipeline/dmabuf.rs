@@ -1,15 +1,17 @@
 //! Zero-copy DMA-BUF import into Vulkan images for video encoding.
 //!
-//! `DmaBufImporter` caches `VkImage`/`VkDeviceMemory` per DMA-BUF file descriptor,
-//! avoiding per-frame `vkCreateImage` + `vkAllocateMemory` (~0.5–1.5ms on NVIDIA).
+//! `DmaBufImporter` caches `pixelforge::DmaBufImage` handles per DMA-BUF file
+//! descriptor, avoiding per-frame `Encoder::import` (`vkCreateImage` +
+//! `vkAllocateMemory`) overhead.
 //!
 //! The cache is keyed by raw fd rather than `wl_buffer` ObjectId because the
 //! NVIDIA Wayland WSI creates a new `wl_buffer` wrapper each frame while the
 //! underlying DMA-BUF fd is stable.
 //!
 //! Kernel fd recycling is caught by a two-layer check on every cache hit:
-//! 1. Import parameters (format, dimensions, modifier) — catches genuine
-//!    reconfigurations (e.g. PQ → scRGB HDR switch).
+//! 1. Import parameters (format, dimensions, modifier, plane layouts, and
+//!    encoder generation) — catches genuine reconfigurations (e.g. PQ → scRGB
+//!    HDR switch or conversion changes).
 //! 2. Buffer identity — catches a recycled fd number pointing at a new buffer
 //!    whose parameters happen to be identical.
 //!
@@ -42,20 +44,20 @@
 //! this way, which is why it is preferred.
 //!
 //! Entries are refcounted: the encoding loop holds an `Arc` while a frame it
-//! submitted may still be read. Each entry is also a pixelforge
-//! [`SourceImage`], which knows which frames read it; dropping the entry waits
-//! for them before the image is destroyed.
+//! submitted may still be read. Each entry holds a pixelforge [`DmaBufImage`],
+//! which tracks which frames read it and waits for them on drop before
+//! destroying the Vulkan image and memory.
 //!
 //! The startup healthcheck reports which method is in use. It warns, but does
 //! not refuse startup, when `kcmp(2)` is unavailable.
 
 use ash::vk;
-use pixelforge::{Handoff, SourceImage, VideoContext};
+use pixelforge::{DmaBuf, DmaBufImage, DmaBufPlane as PixelforgeDmaBufPlane, Encoder, VideoContext};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
-use std::os::unix::io::{BorrowedFd, IntoRawFd};
+use std::os::unix::io::BorrowedFd;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, trace};
@@ -81,7 +83,8 @@ pub(crate) struct DmaBufPlane {
 
 /// Identifying parameters of a DMA-BUF import. A cached image may only be
 /// reused when all of these match the new request; a mismatch on the same fd
-/// means the fd number was recycled for a different buffer.
+/// means the fd number was recycled for a different buffer or the encoder was
+/// reconfigured to a new source/conversion generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ImportParams {
 	width: u32,
@@ -91,10 +94,13 @@ struct ImportParams {
 	plane_count: usize,
 	/// (offset, stride) per plane.
 	plane_layouts: [(u32, u32); 4],
+	/// Monotonic generation incremented when `Encoder::reconfigure` changes
+	/// the encoder's source or conversion.
+	encoder_generation: u64,
 }
 
 impl ImportParams {
-	fn new(width: u32, height: u32, format: vk::Format, planes: &[DmaBufPlane]) -> Self {
+	fn new(width: u32, height: u32, format: vk::Format, planes: &[DmaBufPlane], encoder_generation: u64) -> Self {
 		let mut plane_layouts = [(0, 0); 4];
 		for (i, p) in planes.iter().take(4).enumerate() {
 			plane_layouts[i] = (p.offset, p.stride);
@@ -106,18 +112,14 @@ impl ImportParams {
 			modifier: planes.first().map_or(0, |p| p.modifier),
 			plane_count: planes.len().min(4),
 			plane_layouts,
+			encoder_generation,
 		}
 	}
 }
 
-/// Cached Vulkan resources for a single compositor buffer slot.
-pub(crate) struct CachedImport {
-	/// The image as an encoder source. A DMA-BUF is written outside this
-	/// device, so each frame acquires it from the foreign queue family and
-	/// releases it back.
-	source: SourceImage,
-	image: vk::Image,
-	memory: vk::DeviceMemory,
+/// Cached entry in [`DmaBufCache`].
+struct CacheEntry<T> {
+	value: T,
 	params: ImportParams,
 	/// Duplicate of the DMA-BUF fd. It keeps the buffer alive for identity checks.
 	fd: OwnedFd,
@@ -125,8 +127,51 @@ pub(crate) struct CachedImport {
 	identity: Identity,
 	/// TTL timestamp; `Mutex` lets a cache hit refresh it through a shared `Arc`.
 	last_used: Mutex<Instant>,
-	/// Own context clone so `Drop` can free resources after the importer is gone.
-	context: VideoContext,
+}
+
+impl<T> CacheEntry<T> {
+	/// Check whether `fd` refers to the same DMA-BUF this entry was imported from.
+	fn is_same_buffer(&self, fd: BorrowedFd<'_>) -> bool {
+		self.identity.matches(self.fd.as_fd(), fd)
+	}
+
+	/// Refresh the TTL timestamp.
+	fn touch(&self, now: Instant) {
+		*self.last_used.lock().expect("CachedImport last_used mutex poisoned") = now;
+	}
+
+	/// Current TTL timestamp.
+	fn last_used(&self) -> Instant {
+		*self.last_used.lock().expect("CachedImport last_used mutex poisoned")
+	}
+}
+
+/// Cached `pixelforge::DmaBufImage` and release waiter for a single compositor buffer slot.
+pub(crate) struct CachedImport {
+	image: DmaBufImage,
+	timeline: ash::khr::timeline_semaphore::Device,
+}
+
+impl CachedImport {
+	/// The imported DMA-BUF image, to submit to the encoder via `Frame::external`.
+	pub(crate) fn image(&self) -> &DmaBufImage {
+		&self.image
+	}
+
+	/// Wait on the CPU until every encoder submission that read this DMA-BUF
+	/// has finished reading it.
+	pub(crate) fn wait_released(&self) -> Result<(), String> {
+		let points = self.image.released();
+		if points.is_empty() {
+			return Ok(());
+		}
+		let semaphores: Vec<vk::Semaphore> = points.iter().map(|p| p.semaphore).collect();
+		let values: Vec<u64> = points.iter().map(|p| p.value).collect();
+		let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+		// SAFETY: semaphores belong to the same Vulkan device as `self.timeline`
+		// and stay valid for the lifetime of `VideoContext` held by `self.image`.
+		unsafe { self.timeline.wait_semaphores(&info, u64::MAX) }.map_err(|e| format!("vkWaitSemaphores failed: {e}"))
+	}
 }
 
 /// How the cache checks that two fds refer to the same DMA-BUF.
@@ -241,95 +286,42 @@ impl Identity {
 	}
 }
 
-impl CachedImport {
-	/// The imported image, to submit to the encoder.
-	pub(crate) fn source(&self) -> &SourceImage {
-		&self.source
-	}
-
-	/// Check whether `fd` refers to the same DMA-BUF this entry was imported from.
-	fn is_same_buffer(&self, fd: BorrowedFd<'_>) -> bool {
-		self.identity.matches(self.fd.as_fd(), fd)
-	}
-
-	/// Refresh the TTL timestamp.
-	fn touch(&self, now: Instant) {
-		*self.last_used.lock().expect("CachedImport last_used mutex poisoned") = now;
-	}
-
-	/// Current TTL timestamp.
-	fn last_used(&self) -> Instant {
-		*self.last_used.lock().expect("CachedImport last_used mutex poisoned")
-	}
-}
-
-impl Drop for CachedImport {
-	fn drop(&mut self) {
-		// A frame submitted from it may still be reading it.
-		let _ = self.source.wait_released();
-		// SAFETY: runs when the last `Arc` drops, and the frames that read the
-		// image are done with it, so nothing references the image.
-		unsafe {
-			let device = self.context.device();
-			device.destroy_image(self.image, None);
-			device.free_memory(self.memory, None);
-		}
-	}
-}
-
-/// Imports DMA-BUF fds into Vulkan images with a per-fd cache and TTL eviction.
-///
-/// Layout transitions and queue family transfers are done by the encoder, in
-/// the submission that reads the image, so a first-time import costs no
-/// separate GPU submission.
-pub(crate) struct DmaBufImporter {
-	context: VideoContext,
-	external_memory_fd: ash::khr::external_memory_fd::Device,
+/// Per-fd cache with `kcmp(2)`/`fstat(2)` fd-recycling detection, parameter
+/// matching, and two-stage TTL eviction.
+struct DmaBufCache<T> {
 	/// Buffer identity method, chosen once by [`KcmpProbe`].
 	method: CompareMethod,
-	/// Per-fd cache; `is_same_buffer` catches recycled fds. `Arc`s are shared
-	/// with consumers that keep the image alive while caching a view of it.
-	cache: HashMap<RawFd, Arc<CachedImport>>,
-	/// Stale imports awaiting TTL expiry before the importer drops its `Arc`.
-	retired: Vec<Arc<CachedImport>>,
+	/// Per-fd cache; `is_same_buffer` catches recycled fds.
+	cache: HashMap<RawFd, Arc<CacheEntry<Arc<T>>>>,
+	/// Stale imports awaiting TTL expiry before the cache drops its `Arc`.
+	retired: Vec<Arc<CacheEntry<Arc<T>>>>,
 	/// Calls since the last stale-entry sweep.
 	calls_since_sweep: u32,
 }
 
-impl DmaBufImporter {
-	/// Create a new DMA-BUF importer.
-	pub fn new(context: VideoContext) -> Result<Self, String> {
-		let external_memory_fd = ash::khr::external_memory_fd::Device::load(context.instance(), context.device());
-		let method = KcmpProbe::get().method();
-		debug!("DMA-BUF import cache identity method: {method:?}");
-
-		Ok(Self {
-			context,
-			external_memory_fd,
+impl<T> DmaBufCache<T> {
+	fn new(method: CompareMethod) -> Self {
+		Self {
 			method,
 			cache: HashMap::new(),
 			retired: Vec::new(),
 			calls_since_sweep: 0,
-		})
+		}
 	}
 
-	/// Import a DMA-BUF, reusing a cached import on hit. The `Arc` pins the
-	/// image to the caller.
-	pub fn import_or_reuse(
+	/// Look up `fd` with `params` and buffer identity; on miss, invoke `import`
+	/// with a freshly duplicated `OwnedFd` and cache the result.
+	fn get_or_import(
 		&mut self,
 		fd: RawFd,
-		width: u32,
-		height: u32,
-		format: vk::Format,
-		planes: &[DmaBufPlane],
-	) -> Result<Arc<CachedImport>, String> {
+		params: ImportParams,
+		import: impl FnOnce(OwnedFd) -> Result<T, String>,
+	) -> Result<Arc<T>, String> {
 		self.calls_since_sweep += 1;
 		if self.calls_since_sweep >= SWEEP_INTERVAL_CALLS {
 			self.calls_since_sweep = 0;
 			self.evict_stale();
 		}
-
-		let params = ImportParams::new(width, height, format, planes);
 
 		// SAFETY: the caller keeps `fd` open for the duration of this call.
 		let borrowed_fd = unsafe { BorrowedFd::borrow_raw(fd) };
@@ -340,23 +332,18 @@ impl DmaBufImporter {
 			&& cached.is_same_buffer(borrowed_fd)
 		{
 			cached.touch(now);
-			return Ok(Arc::clone(cached));
+			return Ok(Arc::clone(&cached.value));
 		}
 
 		// Miss: retire the stale entry for TTL-deferred release.
 		if let Some(stale) = self.cache.remove(&fd) {
 			debug!(
-				"fd {fd} now refers to a different buffer (params {:?} -> {:?}); retiring stale import",
+				"fd {fd} now refers to a different buffer or generation (params {:?} -> {:?}); retiring stale import",
 				stale.params, params
 			);
 			stale.touch(now);
 			self.retired.push(stale);
 		}
-
-		debug!(
-			"First import for fd {fd}: {}x{}, format={:?}, stride={}, modifier={:#x}",
-			width, height, format, planes[0].stride, planes[0].modifier
-		);
 
 		// Keep a dup so the buffer stays alive for identity checks.
 		let owned_fd = borrowed_fd
@@ -365,35 +352,25 @@ impl DmaBufImporter {
 		let identity = Identity::read(self.method, owned_fd.as_fd())
 			.map_err(|e| format!("Failed to read DMA-BUF identity for the import cache: {e}"))?;
 
-		let (image, memory) = self.import_internal(width, height, format, planes)?;
-		let source = match SourceImage::new(&self.context, image, Handoff::External) {
-			Ok(source) => source,
-			Err(e) => {
-				// SAFETY: the image was just made and nothing uses it yet.
-				unsafe {
-					self.context.device().destroy_image(image, None);
-					self.context.device().free_memory(memory, None);
-				}
-				return Err(format!("Failed to register DMA-BUF import as an encoder source: {e}"));
-			},
-		};
+		// Provide a separate dup to the importer (`pixelforge::DmaBuf` takes ownership).
+		let import_fd = borrowed_fd
+			.try_clone_to_owned()
+			.map_err(|e| format!("Failed to duplicate DMA-BUF FD for encoder import: {e}"))?;
 
-		let cached = Arc::new(CachedImport {
-			source,
-			image,
-			memory,
+		let value = Arc::new(import(import_fd)?);
+		let entry = Arc::new(CacheEntry {
+			value: Arc::clone(&value),
 			params,
 			fd: owned_fd,
 			identity,
 			last_used: Mutex::new(now),
-			context: self.context.clone(),
 		});
-		self.cache.insert(fd, Arc::clone(&cached));
-		Ok(cached)
+		self.cache.insert(fd, entry);
+		Ok(value)
 	}
 
 	/// Move TTL-expired entries to `retired` for one more `CACHE_TTL` before
-	/// releasing the importer's `Arc` (consumers may still pin the image).
+	/// releasing the cache's `Arc` (consumers may still pin the image).
 	fn evict_stale(&mut self) {
 		let now = Instant::now();
 		let cutoff = now - CACHE_TTL;
@@ -423,141 +400,96 @@ impl DmaBufImporter {
 			);
 		}
 	}
-
-	/// Raw Vulkan DMA-BUF import. Returns `(VkImage, VkDeviceMemory)` in `UNDEFINED` layout.
-	fn import_internal(
-		&self,
-		width: u32,
-		height: u32,
-		format: vk::Format,
-		planes: &[DmaBufPlane],
-	) -> Result<(vk::Image, vk::DeviceMemory), String> {
-		if planes.is_empty() {
-			return Err("At least one DMA-BUF plane is required".to_string());
-		}
-
-		let device = self.context.device();
-
-		// Build DRM format modifier plane layouts for all planes.
-		// AMD modifiers (e.g. tiled/DCC) may require multiple planes;
-		// the layout count must match the modifier's expected plane count.
-		let plane_layouts: Vec<vk::SubresourceLayout> = planes
-			.iter()
-			.map(|p| {
-				vk::SubresourceLayout::default()
-					.offset(p.offset as u64)
-					.row_pitch(p.stride as u64)
-			})
-			.collect();
-
-		let modifier = planes[0].modifier;
-		let mut drm_format_modifier_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
-			.drm_format_modifier(modifier)
-			.plane_layouts(&plane_layouts);
-
-		let mut external_memory_info =
-			vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-		external_memory_info.p_next =
-			&mut drm_format_modifier_info as *mut vk::ImageDrmFormatModifierExplicitCreateInfoEXT as *mut _;
-
-		let mut image_create_info = vk::ImageCreateInfo::default()
-			.image_type(vk::ImageType::TYPE_2D)
-			.format(format)
-			.extent(vk::Extent3D {
-				width,
-				height,
-				depth: 1,
-			})
-			.mip_levels(1)
-			.array_layers(1)
-			.samples(vk::SampleCountFlags::TYPE_1)
-			.tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-			.usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED)
-			.sharing_mode(vk::SharingMode::EXCLUSIVE)
-			.initial_layout(vk::ImageLayout::UNDEFINED);
-		image_create_info.p_next = &mut external_memory_info as *mut vk::ExternalMemoryImageCreateInfo as *mut _;
-
-		let image = unsafe { device.create_image(&image_create_info, None) }
-			.map_err(|e| format!("DMA-BUF image creation: {e}"))?;
-
-		// Memory requirements.
-		let mem_requirements = unsafe { device.get_image_memory_requirements(image) };
-
-		// FD memory properties.
-		let mut memory_fd_properties = vk::MemoryFdPropertiesKHR::default();
-		unsafe {
-			self.external_memory_fd.get_memory_fd_properties(
-				vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
-				planes[0].fd,
-				&mut memory_fd_properties,
-			)
-		}
-		.map_err(|e| format!("Failed to get memory FD properties: {e}"))?;
-
-		// Duplicate the FD — vkAllocateMemory consumes it.
-		let fd = unsafe { BorrowedFd::borrow_raw(planes[0].fd) }
-			.try_clone_to_owned()
-			.map_err(|e| format!("Failed to duplicate DMA-BUF FD: {e}"))?
-			.into_raw_fd();
-
-		let mut import_memory_fd_info = vk::ImportMemoryFdInfoKHR::default()
-			.handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-			.fd(fd);
-
-		let memory_type_bits = mem_requirements.memory_type_bits & memory_fd_properties.memory_type_bits;
-
-		debug!(
-			"Memory allocation: size={}, image_type_bits={:#x}, fd_type_bits={:#x}, combined={:#x}",
-			mem_requirements.size,
-			mem_requirements.memory_type_bits,
-			memory_fd_properties.memory_type_bits,
-			memory_type_bits
-		);
-
-		let memory_type_index = self
-			.context
-			.find_memory_type(memory_type_bits, vk::MemoryPropertyFlags::empty())
-			.ok_or_else(|| "No suitable memory type for DMA-BUF import".to_string())?;
-
-		// Dedicated allocation (required by many drivers for external memory).
-		let mut dedicated_alloc_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
-		import_memory_fd_info.p_next = &mut dedicated_alloc_info as *mut vk::MemoryDedicatedAllocateInfo as *mut _;
-
-		let mut alloc_info = vk::MemoryAllocateInfo::default()
-			.allocation_size(mem_requirements.size)
-			.memory_type_index(memory_type_index);
-		alloc_info.p_next = &mut import_memory_fd_info as *mut vk::ImportMemoryFdInfoKHR as *mut _;
-
-		let memory = unsafe { device.allocate_memory(&alloc_info, None) }.map_err(|e| {
-			unsafe { device.destroy_image(image, None) };
-			format!("DMA-BUF memory import: {e}")
-		})?;
-
-		if let Err(e) = unsafe { device.bind_image_memory(image, memory, 0) } {
-			unsafe {
-				device.free_memory(memory, None);
-				device.destroy_image(image, None);
-			}
-			return Err(format!("DMA-BUF memory bind: {e}"));
-		}
-
-		Ok((image, memory))
-	}
 }
 
-impl Drop for DmaBufImporter {
+impl<T> Drop for DmaBufCache<T> {
 	fn drop(&mut self) {
-		// Releases only the importer's refs; `CachedImport::drop` frees the rest.
 		self.cache.clear();
 		self.retired.clear();
 	}
 }
 
+/// Imports DMA-BUF fds into `pixelforge::DmaBufImage` handles via `Encoder::import`
+/// with a per-fd cache, fd-recycling safety checks, and TTL eviction.
+pub(crate) struct DmaBufImporter {
+	timeline: ash::khr::timeline_semaphore::Device,
+	cache: DmaBufCache<CachedImport>,
+}
+
+impl DmaBufImporter {
+	/// Create a new DMA-BUF importer.
+	pub fn new(context: VideoContext) -> Result<Self, String> {
+		let timeline = ash::khr::timeline_semaphore::Device::load(context.instance(), context.device());
+		let method = KcmpProbe::get().method();
+		debug!("DMA-BUF import cache identity method: {method:?}");
+
+		Ok(Self {
+			timeline,
+			cache: DmaBufCache::new(method),
+		})
+	}
+
+	/// Import a DMA-BUF into `encoder`, reusing a cached `DmaBufImage` on hit.
+	/// The `Arc` pins the imported image to the caller.
+	#[allow(clippy::too_many_arguments)]
+	pub fn import_or_reuse(
+		&mut self,
+		encoder: &Encoder,
+		encoder_generation: u64,
+		fd: RawFd,
+		width: u32,
+		height: u32,
+		drm_format: u32,
+		vk_format: vk::Format,
+		planes: &[DmaBufPlane],
+	) -> Result<Arc<CachedImport>, String> {
+		if planes.is_empty() {
+			return Err("At least one DMA-BUF plane is required".to_string());
+		}
+
+		let params = ImportParams::new(width, height, vk_format, planes, encoder_generation);
+		let timeline = self.timeline.clone();
+		let modifier = planes[0].modifier;
+		let stride0 = planes[0].stride;
+
+		self.cache.get_or_import(fd, params, |import_fd| {
+			let dmabuf = DmaBuf {
+				fd: import_fd,
+				width,
+				height,
+				format: drm_format,
+				modifier,
+				planes: planes
+					.iter()
+					.map(|p| PixelforgeDmaBufPlane {
+						offset: u64::from(p.offset),
+						stride: u64::from(p.stride),
+					})
+					.collect(),
+			};
+
+			let image = encoder
+				.import(&dmabuf)
+				.map_err(|e| format!("Failed to import DMA-BUF into encoder: {e}"))?;
+
+			debug!(
+				"First import for fd {fd}: {width}x{height}, drm_format={drm_format:#x}, format={vk_format:?}, \
+				 stride={stride0}, modifier={modifier:#x}, zero_copy={}",
+				image.is_zero_copy()
+			);
+
+			Ok(CachedImport { image, timeline })
+		})
+	}
+}
+
 #[cfg(test)]
 mod tests {
-	use super::{CompareMethod, DmaBufPlane, Identity, ImportParams, KcmpProbe};
+	use super::{CompareMethod, DmaBufCache, DmaBufPlane, Identity, ImportParams, KcmpProbe};
 	use ash::vk;
-	use std::os::fd::{AsFd, OwnedFd};
+	use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering};
 
 	fn plane(offset: u32, stride: u32) -> DmaBufPlane {
 		DmaBufPlane {
@@ -570,23 +502,30 @@ mod tests {
 
 	#[test]
 	fn import_params_match_for_identical_buffer() {
-		let a = ImportParams::new(1920, 1080, vk::Format::A2B10G10R10_UNORM_PACK32, &[plane(0, 7680)]);
-		let b = ImportParams::new(1920, 1080, vk::Format::A2B10G10R10_UNORM_PACK32, &[plane(0, 7680)]);
+		let a = ImportParams::new(1920, 1080, vk::Format::A2B10G10R10_UNORM_PACK32, &[plane(0, 7680)], 0);
+		let b = ImportParams::new(1920, 1080, vk::Format::A2B10G10R10_UNORM_PACK32, &[plane(0, 7680)], 0);
 		assert_eq!(a, b);
 	}
 
 	#[test]
 	fn import_params_detect_recycled_fd_after_format_switch() {
 		// PQ → scRGB: format and stride differ, so the fd is a cache miss despite same fd number.
-		let pq = ImportParams::new(1920, 1080, vk::Format::A2B10G10R10_UNORM_PACK32, &[plane(0, 7680)]);
-		let scrgb = ImportParams::new(1920, 1080, vk::Format::R16G16B16A16_SFLOAT, &[plane(0, 15360)]);
+		let pq = ImportParams::new(1920, 1080, vk::Format::A2B10G10R10_UNORM_PACK32, &[plane(0, 7680)], 0);
+		let scrgb = ImportParams::new(1920, 1080, vk::Format::R16G16B16A16_SFLOAT, &[plane(0, 15360)], 0);
 		assert_ne!(pq, scrgb);
 	}
 
 	#[test]
 	fn import_params_detect_stride_only_change() {
-		let a = ImportParams::new(1920, 1080, vk::Format::R16G16B16A16_SFLOAT, &[plane(0, 15360)]);
-		let b = ImportParams::new(1920, 1080, vk::Format::R16G16B16A16_SFLOAT, &[plane(0, 16384)]);
+		let a = ImportParams::new(1920, 1080, vk::Format::R16G16B16A16_SFLOAT, &[plane(0, 15360)], 0);
+		let b = ImportParams::new(1920, 1080, vk::Format::R16G16B16A16_SFLOAT, &[plane(0, 16384)], 0);
+		assert_ne!(a, b);
+	}
+
+	#[test]
+	fn import_params_detect_encoder_generation_change() {
+		let a = ImportParams::new(1920, 1080, vk::Format::B8G8R8A8_UNORM, &[plane(0, 7680)], 0);
+		let b = ImportParams::new(1920, 1080, vk::Format::B8G8R8A8_UNORM, &[plane(0, 7680)], 1);
 		assert_ne!(a, b);
 	}
 
@@ -594,6 +533,22 @@ mod tests {
 	/// own inode on a kernel pseudo-filesystem and its own open file description.
 	fn memfd() -> OwnedFd {
 		rustix::fs::memfd_create("moonshine-test", rustix::fs::MemfdFlags::empty()).expect("memfd_create failed")
+	}
+
+	fn available_methods() -> Vec<CompareMethod> {
+		// Some sandboxes block kcmp(2), e.g. Podman's default seccomp profile.
+		// Test it only where the probe found it.
+		let kcmp_available = KcmpProbe::get().method() == CompareMethod::Kcmp;
+		if !kcmp_available {
+			eprintln!(
+				"kcmp(2) unavailable ({:?}); testing the inode method only",
+				KcmpProbe::get()
+			);
+		}
+		[CompareMethod::Kcmp, CompareMethod::Inode]
+			.into_iter()
+			.filter(|&method| method == CompareMethod::Inode || kcmp_available)
+			.collect()
 	}
 
 	#[test]
@@ -604,20 +559,7 @@ mod tests {
 		// Different buffer: its own open file description and inode.
 		let other = memfd();
 
-		// Some sandboxes block kcmp(2), e.g. Podman's default seccomp profile.
-		// Test it only where the probe found it.
-		let kcmp_available = KcmpProbe::get().method() == CompareMethod::Kcmp;
-		if !kcmp_available {
-			eprintln!(
-				"kcmp(2) unavailable ({:?}); testing the inode method only",
-				KcmpProbe::get()
-			);
-		}
-		let methods = [CompareMethod::Kcmp, CompareMethod::Inode]
-			.into_iter()
-			.filter(|&method| method == CompareMethod::Inode || kcmp_available);
-
-		for method in methods {
+		for method in available_methods() {
 			let identity = Identity::read(method, buffer.as_fd()).unwrap();
 			assert!(
 				identity.matches(buffer.as_fd(), dup.as_fd()),
@@ -627,6 +569,71 @@ mod tests {
 				!identity.matches(buffer.as_fd(), other.as_fd()),
 				"{method:?}: other buffer must not match"
 			);
+		}
+	}
+
+	#[test]
+	fn cache_detects_recycled_fd_with_matching_parameters() {
+		for method in available_methods() {
+			let mut cache: DmaBufCache<usize> = DmaBufCache::new(method);
+			let imports = AtomicUsize::new(0);
+			let params = ImportParams::new(3840, 2160, vk::Format::A2B10G10R10_UNORM_PACK32, &[plane(0, 15360)], 0);
+
+			let mut slot_fd = memfd();
+			let raw_fd = slot_fd.as_raw_fd();
+
+			// First import populates cache.
+			let first = cache
+				.get_or_import(raw_fd, params, |_fd| Ok(imports.fetch_add(1, Ordering::Relaxed) + 1))
+				.unwrap();
+			assert_eq!(*first, 1);
+
+			// Second call with the same buffer and identical params is a cache hit.
+			let hit = cache
+				.get_or_import(raw_fd, params, |_fd| Ok(imports.fetch_add(1, Ordering::Relaxed) + 1))
+				.unwrap();
+			assert!(Arc::ptr_eq(&first, &hit), "{method:?}: expected cache hit");
+			assert_eq!(imports.load(Ordering::Relaxed), 1);
+
+			// Recycle the exact same raw fd number to point at a brand-new buffer
+			// with identical ImportParams via dup2.
+			let replacement = memfd();
+			rustix::io::dup2(&replacement, &mut slot_fd).expect("dup2 failed");
+			assert_eq!(slot_fd.as_raw_fd(), raw_fd);
+
+			let second = cache
+				.get_or_import(raw_fd, params, |_fd| Ok(imports.fetch_add(1, Ordering::Relaxed) + 1))
+				.unwrap();
+			assert_eq!(
+				*second, 2,
+				"{method:?}: recycled fd with matching params must trigger re-import"
+			);
+			assert!(!Arc::ptr_eq(&first, &second));
+			assert_eq!(imports.load(Ordering::Relaxed), 2);
+		}
+	}
+
+	#[test]
+	fn cache_reimports_after_encoder_generation_change() {
+		for method in available_methods() {
+			let mut cache: DmaBufCache<usize> = DmaBufCache::new(method);
+			let imports = AtomicUsize::new(0);
+			let fd = memfd();
+			let raw_fd = fd.as_raw_fd();
+
+			let gen0 = ImportParams::new(1920, 1080, vk::Format::B8G8R8A8_UNORM, &[plane(0, 7680)], 0);
+			let gen1 = ImportParams::new(1920, 1080, vk::Format::B8G8R8A8_UNORM, &[plane(0, 7680)], 1);
+
+			let first = cache
+				.get_or_import(raw_fd, gen0, |_fd| Ok(imports.fetch_add(1, Ordering::Relaxed) + 1))
+				.unwrap();
+			let second = cache
+				.get_or_import(raw_fd, gen1, |_fd| Ok(imports.fetch_add(1, Ordering::Relaxed) + 1))
+				.unwrap();
+
+			assert_eq!(*first, 1);
+			assert_eq!(*second, 2);
+			assert!(!Arc::ptr_eq(&first, &second));
 		}
 	}
 }

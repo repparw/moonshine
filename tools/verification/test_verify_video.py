@@ -31,6 +31,33 @@ class VerifyVideoTests(unittest.TestCase):
         gpu = no_gpu + "\ngpu_encode: samples=5 avg=100us p50=100us p95=101us; bitstream_ready: avg=200us"
         self.assertEqual(verify_video.summarize(gpu)["gpu_timing_samples"], 5)
 
+    def test_session_latency_percentiles_are_recorded(self):
+        log = "\n".join([
+            "Interval [3 frames, 40.0 fps, 3.0 Mbps]",
+            "  fence_wait: avg=999us  min=999us  max=999us",
+            "            p50=999us  p95=999us  p99=999us",
+            "Session [120 frames, 60.0 fps, 80.00 Mbps]",
+            "  total:    avg=2100us  min=1500us  max=4000us",
+            "            p50=2000us  p95=3100us  p99=3600us",
+            "  fence_wait: avg=0us  min=0us  max=2us",
+            "            p50=0us  p95=1us  p99=2us",
+            "  dmabuf_import: avg=12us  min=5us  max=80us",
+            "            p50=10us  p95=30us  p99=65us",
+            "  submit:   avg=400us  min=250us  max=900us",
+            "            p50=380us  p95=620us  p99=810us",
+            "  enc_wait: avg=1600us  min=1100us  max=3000us",
+            "            p50=1550us  p95=2400us  p99=2850us",
+            "  gpu_encode: samples=120 avg=1200us p50=1180us p95=1500us p99=1750us; bitstream_ready: avg=1700us p50=1650us p95=2450us p99=2900us",
+        ])
+        summary = verify_video.summarize(log)
+        self.assertEqual(summary["frames"], 120)
+        self.assertEqual(summary["gpu_timing_samples"], 120)
+        self.assertEqual(summary["latency_us"]["fence_wait"], {"p50": 0, "p95": 1, "p99": 2})
+        self.assertEqual(summary["latency_us"]["dmabuf_import"], {"p50": 10, "p95": 30, "p99": 65})
+        self.assertEqual(summary["latency_us"]["encode_wait"], {"p50": 1550, "p95": 2400, "p99": 2850})
+        self.assertEqual(summary["latency_us"]["gpu_encode"], {"p50": 1180, "p95": 1500, "p99": 1750})
+        self.assertEqual(summary["latency_us"]["bitstream_ready"], {"p50": 1650, "p95": 2450, "p99": 2900})
+
     def test_zero_frames_fails_smoke_even_on_success_exit(self):
         with tempfile.TemporaryDirectory() as folder:
             checks = {"app": "/bin/true", "bench": "/bin/true", "render_nodes": ["/dev/dri/renderD128"], "problems": []}
