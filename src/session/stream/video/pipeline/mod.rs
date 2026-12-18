@@ -405,15 +405,12 @@ async fn run_packet_consumer(
 
 		// Inject HDR metadata into the bitstream on key frames, but only when
 		// encoding as BT.2020+PQ. SDR frames encoded as BT.709 carry no HDR SEI.
-		// H.264/HEVC SEI NALUs are skipped by default because Moonlight strips
-		// them on receipt and uses control-stream HDR metadata; AV1 OBU
-		// metadata is always injected.
 		if packet.is_key_frame() && frame_context.inject_hdr {
 			// Fall back to default HDR10 metadata when the content provides none
 			// (e.g. scRGB swapchains carry no mastering metadata), staying
 			// consistent with the control-stream HDR metadata.
 			let m = frame_context.hdr_metadata.unwrap_or_else(HdrMetadata::fallback);
-			hdr_sei::maybe_inject_hdr_metadata(&mut packet.data, &m, ctx.video_format, config.inject_hdr_sei);
+			packet.data = hdr_sei::inject_hdr_metadata(&packet.data, &m, ctx.video_format);
 		}
 
 		// GPU hardware time and submit-to-bitstream-ready wall time come from
