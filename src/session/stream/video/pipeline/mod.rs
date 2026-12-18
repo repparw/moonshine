@@ -262,8 +262,10 @@ fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) 
 	let p99 = |v: &[u64]| v[(v.len() as f64 * 0.99) as usize];
 	let gpu_encode_p50_us = (!gpu_encodes.is_empty()).then(|| p50(&gpu_encodes));
 	let gpu_encode_p95_us = (!gpu_encodes.is_empty()).then(|| p95(&gpu_encodes));
+	let gpu_encode_p99_us = (!gpu_encodes.is_empty()).then(|| p99(&gpu_encodes));
 	let bitstream_ready_p50_us = (!bitstream_readies.is_empty()).then(|| p50(&bitstream_readies));
 	let bitstream_ready_p95_us = (!bitstream_readies.is_empty()).then(|| p95(&bitstream_readies));
+	let bitstream_ready_p99_us = (!bitstream_readies.is_empty()).then(|| p99(&bitstream_readies));
 
 	tracing::debug!(
 		frames = n,
@@ -278,8 +280,10 @@ fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) 
 		channel_p99_us = p99(&channel),
 		fence_wait_p50_us = p50(&fence_waits),
 		fence_wait_p95_us = p95(&fence_waits),
+		fence_wait_p99_us = p99(&fence_waits),
 		dmabuf_import_p50_us = p50(&dmabuf_imports),
 		dmabuf_import_p95_us = p95(&dmabuf_imports),
+		dmabuf_import_p99_us = p99(&dmabuf_imports),
 		convert_p50_us = p50(&converts),
 		convert_p95_us = p95(&converts),
 		convert_p99_us = p99(&converts),
@@ -295,8 +299,10 @@ fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) 
 		gpu_timing_samples = gpu_encodes.len(),
 		gpu_encode_p50_us = ?gpu_encode_p50_us,
 		gpu_encode_p95_us = ?gpu_encode_p95_us,
+		gpu_encode_p99_us = ?gpu_encode_p99_us,
 		bitstream_ready_p50_us = ?bitstream_ready_p50_us,
 		bitstream_ready_p95_us = ?bitstream_ready_p95_us,
+		bitstream_ready_p99_us = ?bitstream_ready_p99_us,
 		packetize_p50_us = p50(&packetizes),
 		send_p50_us = p50(&sends),
 		send_p95_us = p95(&sends),

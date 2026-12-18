@@ -15,7 +15,21 @@ import sys
 
 VIDEO_PORT = 47998  # moonshine-bench uses VideoStreamConfig::default()
 SESSION_RE = re.compile(r"Session \[(\d+) frames, ([0-9.]+) fps,")
-GPU_RE = re.compile(r"gpu_encode: samples=(\d+)")
+GPU_RE = re.compile(
+    r"gpu_encode: samples=(\d+) avg=[0-9.]+us p50=(\d+)us p95=(\d+)us(?: p99=(\d+)us)?;"
+    r"\s*bitstream_ready: avg=[0-9.]+us(?: p50=(\d+)us p95=(\d+)us(?: p99=(\d+)us)?)?"
+)
+STAGE_RE = re.compile(
+    r"(total|fence_wait|dmabuf_import|submit|enc_wait):\s+avg=[0-9.]+us\s+min=\d+us\s+max=\d+us\s*\n"
+    r".*?p50=(\d+)us\s+p95=(\d+)us\s+p99=(\d+)us"
+)
+STAGE_NAME_MAP = {
+    "total": "total",
+    "fence_wait": "fence_wait",
+    "dmabuf_import": "dmabuf_import",
+    "submit": "submit",
+    "enc_wait": "encode_wait",
+}
 
 
 def check_port_free():
@@ -54,12 +68,41 @@ def summarize(log):
     """Read the completed session report, not an interval or frame-level message."""
     matches = list(SESSION_RE.finditer(log))
     match = matches[-1] if matches else None
-    gpu = list(GPU_RE.finditer(log))
-    return {
+    section = log[match.start():] if match else ""
+    gpu_matches = list(GPU_RE.finditer(section if match else log))
+    gpu_match = gpu_matches[-1] if gpu_matches else None
+    latency_us = {}
+    for stage in STAGE_RE.finditer(section):
+        key = STAGE_NAME_MAP[stage.group(1)]
+        latency_us[key] = {
+            "p50": int(stage.group(2)),
+            "p95": int(stage.group(3)),
+            "p99": int(stage.group(4)),
+        }
+    if gpu_match:
+        gpu_entry = {
+            "p50": int(gpu_match.group(2)),
+            "p95": int(gpu_match.group(3)),
+        }
+        if gpu_match.group(4) is not None:
+            gpu_entry["p99"] = int(gpu_match.group(4))
+        latency_us["gpu_encode"] = gpu_entry
+        if gpu_match.group(5) is not None and gpu_match.group(6) is not None:
+            ready_entry = {
+                "p50": int(gpu_match.group(5)),
+                "p95": int(gpu_match.group(6)),
+            }
+            if gpu_match.group(7) is not None:
+                ready_entry["p99"] = int(gpu_match.group(7))
+            latency_us["bitstream_ready"] = ready_entry
+    result = {
         "frames": int(match.group(1)) if match else 0,
         "fps": float(match.group(2)) if match else None,
-        "gpu_timing_samples": int(gpu[-1].group(1)) if gpu else None,
+        "gpu_timing_samples": int(gpu_match.group(1)) if gpu_match else None,
     }
+    if latency_us:
+        result["latency_us"] = latency_us
+    return result
 
 
 def run_benchmark(command, timeout_seconds):
