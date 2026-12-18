@@ -76,6 +76,11 @@ impl HoldToHome {
 		}
 	}
 
+	/// Whether hold-to-Home remapping is enabled (`hold_ms > 0`).
+	pub fn is_enabled(&self) -> bool {
+		self.source_mask.is_some()
+	}
+
 	/// Process incoming button flags at time `now`, returning the flags that
 	/// should actually be applied to the gamepad and any transition that occurred.
 	pub fn apply(&mut self, flags: u32, now: Instant) -> (u32, HoldTransition) {

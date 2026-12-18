@@ -598,6 +598,286 @@ struct VideoPipelineInner {
 	keys_rx: SessionKeysReceiver,
 }
 
+/// Single-slot latest-frame mailbox bridging a blocking capture channel onto an
+/// async `tokio::select!` waiter. Replacing an unconsumed frame drops the older
+/// frame outside the lock so its DMA-BUF pool slot returns to the compositor
+/// immediately.
+struct LatestFrameMailbox<F> {
+	state: std::sync::Mutex<FrameMailboxState<F>>,
+	notify: tokio::sync::Notify,
+}
+
+struct FrameMailboxState<F> {
+	latest: Option<F>,
+	disconnected: bool,
+}
+
+impl<F> LatestFrameMailbox<F> {
+	fn new() -> Arc<Self> {
+		Arc::new(Self {
+			state: std::sync::Mutex::new(FrameMailboxState {
+				latest: None,
+				disconnected: false,
+			}),
+			notify: tokio::sync::Notify::new(),
+		})
+	}
+
+	fn offer(&self, frame: F) {
+		let evicted = {
+			let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+			guard.latest.replace(frame)
+		};
+		drop(evicted);
+		self.notify.notify_one();
+	}
+
+	fn mark_disconnected(&self) {
+		{
+			let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+			guard.disconnected = true;
+		}
+		self.notify.notify_one();
+	}
+
+	fn try_take(&self) -> Result<Option<F>, ()> {
+		let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(frame) = guard.latest.take() {
+			Ok(Some(frame))
+		} else if guard.disconnected {
+			Err(())
+		} else {
+			Ok(None)
+		}
+	}
+
+	async fn wait_ready(&self) {
+		loop {
+			let notified = self.notify.notified();
+			{
+				let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+				if guard.latest.is_some() || guard.disconnected {
+					return;
+				}
+			}
+			notified.await;
+		}
+	}
+}
+
+/// Drain any additional frames already queued in the capture channel so only the
+/// newest frame is encoded and older queued frames are dropped immediately.
+fn drain_to_latest_frame<F, E>(mut latest: F, mut try_recv: impl FnMut() -> Result<F, E>) -> (F, usize) {
+	let mut dropped = 0usize;
+	while let Ok(newer) = try_recv() {
+		latest = newer;
+		dropped += 1;
+	}
+	(latest, dropped)
+}
+
+#[derive(Default)]
+struct RecoveryRequests {
+	reset_epoch: Option<u32>,
+	idr_requested: bool,
+	invalidations: Vec<u32>,
+}
+
+impl RecoveryRequests {
+	fn any(&self) -> bool {
+		self.reset_epoch.is_some() || self.idr_requested || !self.invalidations.is_empty()
+	}
+
+	fn drain_nonblocking(
+		&mut self,
+		reset_rx: &mut broadcast::Receiver<u32>,
+		idr_rx: &mut broadcast::Receiver<()>,
+		invalidate_rx: &mut broadcast::Receiver<(u32, u32)>,
+		reset_open: &mut bool,
+		idr_open: &mut bool,
+		invalidate_open: &mut bool,
+	) {
+		if *reset_open {
+			loop {
+				match reset_rx.try_recv() {
+					Ok(epoch) => self.reset_epoch = Some(epoch),
+					Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+					Err(broadcast::error::TryRecvError::Empty) => break,
+					Err(broadcast::error::TryRecvError::Closed) => {
+						*reset_open = false;
+						break;
+					},
+				}
+			}
+		}
+
+		if *idr_open {
+			loop {
+				match idr_rx.try_recv() {
+					Ok(()) => {
+						self.idr_requested = true;
+					},
+					Err(broadcast::error::TryRecvError::Lagged(n)) => {
+						tracing::debug!("IDR frame channel lagged by {n} messages.");
+						self.idr_requested = true;
+					},
+					Err(broadcast::error::TryRecvError::Empty) => break,
+					Err(broadcast::error::TryRecvError::Closed) => {
+						*idr_open = false;
+						break;
+					},
+				}
+			}
+		}
+
+		if *invalidate_open {
+			loop {
+				match invalidate_rx.try_recv() {
+					Ok((first, _last)) => {
+						self.invalidations.push(first);
+					},
+					Err(broadcast::error::TryRecvError::Lagged(n)) => {
+						tracing::debug!("Invalidation channel lagged by {n} messages; forcing IDR.");
+						self.idr_requested = true;
+					},
+					Err(broadcast::error::TryRecvError::Empty) => break,
+					Err(broadcast::error::TryRecvError::Closed) => {
+						*invalidate_open = false;
+						break;
+					},
+				}
+			}
+		}
+	}
+}
+
+enum EncodeWake<F> {
+	/// Ready to proceed with an optional newest frame and any recovery requests.
+	Ready {
+		frame: Option<F>,
+		recovery: RecoveryRequests,
+	},
+	/// Capture channel disconnected (compositor stopped).
+	Disconnected,
+	/// Session shutdown triggered.
+	Shutdown,
+}
+
+/// Wait for the next frame, IDR request, reference-frame invalidation, stream reset,
+/// or shutdown without blocking behind a `frame_interval` timeout.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_encode_work<F, E>(
+	mailbox: &LatestFrameMailbox<F>,
+	mut try_recv_direct: impl FnMut() -> Result<F, E>,
+	reset_rx: &mut broadcast::Receiver<u32>,
+	idr_rx: &mut broadcast::Receiver<()>,
+	invalidate_rx: &mut broadcast::Receiver<(u32, u32)>,
+	reset_open: &mut bool,
+	idr_open: &mut bool,
+	invalidate_open: &mut bool,
+	stop: &ShutdownManager<SessionShutdownReason>,
+	last_frame_time: &mut std::time::Instant,
+) -> EncodeWake<F> {
+	let mut recovery = RecoveryRequests::default();
+	recovery.drain_nonblocking(reset_rx, idr_rx, invalidate_rx, reset_open, idr_open, invalidate_open);
+
+	let take_latest = |try_recv_direct: &mut dyn FnMut() -> Result<F, E>| -> Result<Option<F>, ()> {
+		match mailbox.try_take() {
+			Ok(Some(first)) => {
+				let (latest, dropped) = drain_to_latest_frame(first, try_recv_direct);
+				if dropped > 0 {
+					tracing::trace!("Dropped {dropped} stale queued capture frame(s) before encode.");
+				}
+				Ok(Some(latest))
+			},
+			Ok(None) => match try_recv_direct() {
+				Ok(first) => {
+					let (latest, dropped) = drain_to_latest_frame(first, try_recv_direct);
+					if dropped > 0 {
+						tracing::trace!("Dropped {dropped} stale queued capture frame(s) before encode.");
+					}
+					Ok(Some(latest))
+				},
+				Err(_) => Ok(None),
+			},
+			Err(()) => Err(()),
+		}
+	};
+
+	match take_latest(&mut try_recv_direct) {
+		Ok(Some(frame)) => {
+			return EncodeWake::Ready {
+				frame: Some(frame),
+				recovery,
+			};
+		},
+		Ok(None) if recovery.any() => {
+			return EncodeWake::Ready { frame: None, recovery };
+		},
+		Ok(None) => {},
+		Err(()) => return EncodeWake::Disconnected,
+	}
+
+	loop {
+		if stop.is_shutdown_triggered() {
+			return EncodeWake::Shutdown;
+		}
+
+		let idle_wait = std::time::Duration::from_secs(5).saturating_sub(last_frame_time.elapsed());
+		let idle_sleep = tokio::time::sleep(idle_wait.max(std::time::Duration::from_millis(10)));
+
+		tokio::select! {
+			_ = mailbox.wait_ready() => {},
+			res = reset_rx.recv(), if *reset_open => match res {
+				Ok(epoch) => recovery.reset_epoch = Some(epoch),
+				Err(broadcast::error::RecvError::Lagged(_)) => {},
+				Err(broadcast::error::RecvError::Closed) => *reset_open = false,
+			},
+			res = idr_rx.recv(), if *idr_open => match res {
+				Ok(()) => recovery.idr_requested = true,
+				Err(broadcast::error::RecvError::Lagged(n)) => {
+					tracing::debug!("IDR frame channel lagged by {n} messages.");
+					recovery.idr_requested = true;
+				},
+				Err(broadcast::error::RecvError::Closed) => *idr_open = false,
+			},
+			res = invalidate_rx.recv(), if *invalidate_open => match res {
+				Ok((first, _last)) => recovery.invalidations.push(first),
+				Err(broadcast::error::RecvError::Lagged(n)) => {
+					tracing::debug!("Invalidation channel lagged by {n} messages; forcing IDR.");
+					recovery.idr_requested = true;
+				},
+				Err(broadcast::error::RecvError::Closed) => *invalidate_open = false,
+			},
+			_ = stop.wait_shutdown_triggered() => return EncodeWake::Shutdown,
+			_ = idle_sleep => {
+				if last_frame_time.elapsed() > std::time::Duration::from_secs(5) {
+					tracing::warn!("No frames received for 5 seconds");
+					*last_frame_time = std::time::Instant::now();
+				}
+				continue;
+			},
+		}
+
+		// Drain any additional recovery requests that arrived together.
+		recovery.drain_nonblocking(reset_rx, idr_rx, invalidate_rx, reset_open, idr_open, invalidate_open);
+
+		match take_latest(&mut try_recv_direct) {
+			Ok(Some(frame)) => {
+				return EncodeWake::Ready {
+					frame: Some(frame),
+					recovery,
+				};
+			},
+			Ok(None) if recovery.any() => {
+				return EncodeWake::Ready { frame: None, recovery };
+			},
+			Ok(None) => continue,
+			Err(()) => return EncodeWake::Disconnected,
+		}
+	}
+}
+
 impl VideoPipelineInner {
 	#[allow(clippy::too_many_arguments)]
 	fn run(
@@ -642,6 +922,7 @@ impl VideoPipelineInner {
 
 		// Start the capture and encoding loop.
 		if let Err(e) = self.run_encoding_loop(
+			&rt,
 			runtime,
 			frames,
 			context,
@@ -733,6 +1014,7 @@ impl VideoPipelineInner {
 	#[allow(clippy::too_many_arguments)]
 	fn run_encoding_loop(
 		&self,
+		local_rt: &tokio::runtime::Runtime,
 		runtime: tokio::runtime::Handle,
 		frames: CompositorFrames,
 		context: VideoContext,
@@ -749,9 +1031,37 @@ impl VideoPipelineInner {
 		let ctx = &self.context;
 
 		// The compositor is launched before the streams start.
-		let Some(frames) = frames.get() else {
+		let Some(frames_rx) = frames.get() else {
 			return Err("The compositor was not launched".to_string());
 		};
+
+		// Bridge ferriscope's blocking `FrameReceiver` onto a single-slot
+		// `LatestFrameMailbox` so the encoding loop can `tokio::select!` across
+		// new frames, IDR requests, reference invalidations, and shutdown without
+		// waiting on a `frame_interval` timeout.
+		let frame_mailbox = LatestFrameMailbox::new();
+		{
+			let frames_for_bridge = Arc::clone(&frames);
+			let mailbox_for_bridge = Arc::clone(&frame_mailbox);
+			std::thread::Builder::new()
+				.name("video-frame-rx".to_string())
+				.spawn(move || {
+					let Some(rx) = frames_for_bridge.get() else {
+						mailbox_for_bridge.mark_disconnected();
+						return;
+					};
+					loop {
+						match rx.recv() {
+							Ok(frame) => mailbox_for_bridge.offer(frame),
+							Err(ferriscope::RecvError::Disconnected) => {
+								mailbox_for_bridge.mark_disconnected();
+								break;
+							},
+						}
+					}
+				})
+				.map_err(|e| format!("Failed to spawn video frame receiver thread: {e}"))?;
+		}
 
 		let mut packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
 		packetizer.warm_up(self.config.fec_percentage, ctx.minimum_fec_packets);
@@ -800,8 +1110,10 @@ impl VideoPipelineInner {
 		let mut last_drop_warn: Option<std::time::Instant> = None;
 
 		// Encoding loop - receives frames from compositor.
-		let frame_interval = std::time::Duration::from_secs_f64(1.0 / ctx.fps as f64);
 		let mut last_frame_time = std::time::Instant::now();
+		let mut reset_open = true;
+		let mut idr_open = true;
+		let mut invalidate_open = true;
 
 		// DMA-BUF importer for zero-copy capture (initialized on first DMA-BUF frame).
 		let mut dmabuf_importer: Option<DmaBufImporter> = None;
@@ -830,28 +1142,33 @@ impl VideoPipelineInner {
 		};
 
 		while !stop_session_manager.is_shutdown_triggered() {
-			let mut pending_idr = false;
+			let wake = local_rt.block_on(wait_for_encode_work(
+				&frame_mailbox,
+				|| frames_rx.try_recv(),
+				&mut reset_request_rx,
+				&mut idr_frame_request_rx,
+				&mut invalidate_request_rx,
+				&mut reset_open,
+				&mut idr_open,
+				&mut invalidate_open,
+				&stop_session_manager,
+				&mut last_frame_time,
+			));
 
-			// Drain any pending stream-reset requests (client reconnect/resume).
-			//
-			// Moonlight starts every (re)connected session with its frame counter at 1
-			// and waits for an IDR. Because we keep the pipeline running across a resume,
-			// `frame_number` keeps climbing, so a reconnecting client would see the first
-			// frame's index as a huge jump from its expected 1 — counted as ~100% frame
-			// loss within its sampling window, which immediately trips CONN_STATUS_POOR
-			// ("Your network connection isn't performing well"). Reset the frame and RTP
-			// sequence counters and force an IDR so the resumed client sees a clean stream
-			// starting from frame 1.
-			let mut pending_reset = None;
-			loop {
-				match reset_request_rx.try_recv() {
-					Ok(epoch) => pending_reset = Some(epoch),
-					// The newest epoch is still queued; the next try_recv returns it.
-					Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-					Err(broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Empty) => break,
-				}
-			}
-			if let Some(epoch) = pending_reset {
+			let (received_frame, recovery) = match wake {
+				EncodeWake::Ready { frame, recovery } => (frame, recovery),
+				EncodeWake::Disconnected => {
+					tracing::debug!("Frame channel disconnected - compositor stopped");
+					let _ = stop_session_manager.trigger_shutdown(SessionShutdownReason::CompositorStopped);
+					break;
+				},
+				EncodeWake::Shutdown => break,
+			};
+
+			let mut pending_recovery = false;
+
+			// Apply any stream-reset requests (client reconnect/resume).
+			if let Some(epoch) = recovery.reset_epoch {
 				tracing::info!("Resetting video frame counter for resumed client and forcing IDR.");
 				// Counters live on the consumer task; reset them in order.
 				let _ = frame_ctx_tx.blocking_send(ConsumerMessage::ResetCounters(epoch));
@@ -859,108 +1176,74 @@ impl VideoPipelineInner {
 				// new epoch; anchor the invalidation index mapping to it.
 				frame_number_base = submitted_count;
 				encoder.request_idr();
-				pending_idr = true;
+				pending_recovery = true;
 			}
 
-			// Drain any pending IDR requests.
-			loop {
-				match idr_frame_request_rx.try_recv() {
-					Ok(()) => {
-						tracing::debug!("IDR frame requested");
-						encoder.request_idr();
-						pending_idr = true;
-					},
-					Err(broadcast::error::TryRecvError::Lagged(n)) => {
-						tracing::debug!("IDR frame channel lagged by {n} messages.");
-						encoder.request_idr();
-						pending_idr = true;
-					},
-					Err(broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Empty) => break,
-				}
+			// Apply any IDR requests.
+			if recovery.idr_requested {
+				tracing::debug!("IDR frame requested");
+				encoder.request_idr();
+				pending_recovery = true;
 			}
 
-			// Drain any pending reference-frame-invalidation requests. Each takes
-			// effect on the next submitted frame, which then predicts from a
-			// surviving reference instead of forcing an IDR (the encoder still
-			// falls back to an IDR when no reference survives).
-			loop {
-				match invalidate_request_rx.try_recv() {
-					Ok((first, _last)) => {
-						let first_display_order = frame_number_base + (first.max(1) as u64 - 1);
-						tracing::debug!(
-							"Reference frame invalidation requested from client frame {first} (display order {first_display_order})"
-						);
-						encoder.invalidate_reference_frames(first_display_order);
-					},
-					Err(broadcast::error::TryRecvError::Lagged(n)) => {
-						// Missed some loss reports; force an IDR to be safe.
-						tracing::debug!("Invalidation channel lagged by {n} messages; forcing IDR.");
-						encoder.request_idr();
-						pending_idr = true;
-					},
-					Err(broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Empty) => break,
-				}
+			// Apply any reference-frame-invalidation requests. Each takes effect
+			// on the next submitted (or repeated) frame, predicting from a
+			// surviving reference or falling back to an IDR when none survives.
+			for first in recovery.invalidations {
+				let first_display_order = frame_number_base + (first.max(1) as u64 - 1);
+				tracing::debug!(
+					"Reference frame invalidation requested from client frame {first} (display order {first_display_order})"
+				);
+				encoder.invalidate_reference_frames(first_display_order);
+				pending_recovery = true;
 			}
 
-			// Try to receive a frame from compositor (with timeout).
-			let received_frame = match frames.recv_timeout(frame_interval) {
-				Ok(frame) => Some(frame),
-				Err(ferriscope::RecvTimeoutError::Timeout) => {
-					// No frame received within timeout.
-					// If we have a pending IDR request, re-encode the last frame,
-					// which the encoder still holds in its input image.
-					if pending_idr && has_encoded {
-						tracing::debug!("Re-encoding last frame for IDR request (no re-import)");
-						// Use current time as created_at for the re-encoded IDR (no actual frame).
-						let now = std::time::Instant::now();
-						match encoder.repeat() {
-							Ok(future) => {
-								let submitted_at = std::time::Instant::now();
-								let inject_hdr = is_hdr(&encoder);
-								let frame_context = FrameContext {
-									created_at: now,
-									sequence: None,
-									channel_wait: std::time::Duration::ZERO,
-									import: std::time::Duration::ZERO,
-									convert: std::time::Duration::ZERO,
-									submit: submitted_at.duration_since(now),
-									submitted_at,
-									inject_hdr,
-									hdr_metadata: last_hdr_state.metadata,
-								};
-								// Count this frame in flight; released when the network sender takes
-								// it or the consumer drops it.
-								in_flight.fetch_add(1, Ordering::Relaxed);
-								submitted_count += 1;
-								let _ = frame_ctx_tx.blocking_send(ConsumerMessage::Frame(frame_context, future));
-							},
-							Err(PixelForgeError::DeviceLost) => {
-								return Err("Failed to re-encode frame for IDR request: the GPU was lost".to_string());
-							},
-							Err(e) => tracing::warn!("Failed to re-encode frame for IDR request: {e}"),
-						}
+			// When a recovery request arrives on a static screen (no new compositor
+			// frame ready) and at least one frame has been encoded, re-encode the
+			// last frame right away instead of waiting for `frame_interval`.
+			// Never gate `encoder.repeat()` behind `MAX_FRAMES_IN_FLIGHT`.
+			if received_frame.is_none() {
+				if pending_recovery && has_encoded {
+					tracing::debug!("Re-encoding last frame for recovery request (no re-import)");
+					let now = std::time::Instant::now();
+					match encoder.repeat() {
+						Ok(future) => {
+							let submitted_at = std::time::Instant::now();
+							let inject_hdr = is_hdr(&encoder);
+							let frame_context = FrameContext {
+								created_at: now,
+								sequence: None,
+								channel_wait: std::time::Duration::ZERO,
+								import: std::time::Duration::ZERO,
+								convert: std::time::Duration::ZERO,
+								submit: submitted_at.duration_since(now),
+								submitted_at,
+								inject_hdr,
+								hdr_metadata: last_hdr_state.metadata,
+							};
+							// Count this frame in flight; released when the network sender takes
+							// it or the consumer drops it.
+							in_flight.fetch_add(1, Ordering::Relaxed);
+							submitted_count += 1;
+							let _ = frame_ctx_tx.blocking_send(ConsumerMessage::Frame(frame_context, future));
+						},
+						Err(PixelForgeError::DeviceLost) => {
+							return Err("Failed to re-encode frame for IDR request: the GPU was lost".to_string());
+						},
+						Err(e) => tracing::warn!("Failed to re-encode frame for IDR request: {e}"),
 					}
-					if !pending_idr && last_frame_time.elapsed() > std::time::Duration::from_secs(5) {
-						tracing::warn!("No frames received for 5 seconds");
-						last_frame_time = std::time::Instant::now();
-					}
-					None
-				},
-				Err(ferriscope::RecvTimeoutError::Disconnected) => {
-					tracing::debug!("Frame channel disconnected - compositor stopped");
-					let _ = stop_session_manager.trigger_shutdown(SessionShutdownReason::CompositorStopped);
-					break;
-				},
-			};
+				}
+				continue;
+			}
 
 			if let Some(frame) = received_frame {
 				// Drop-to-catch-up: if the consumer (packetize/network-send) is too
 				// far behind, skip this capture *before* encoding it so the stream
 				// stays realtime instead of accumulating latency. Dropping pre-encode
 				// keeps the encoded P-frame chain valid (a skipped frame never enters
-				// the encoder's reference state). The IDR re-encode path is never
-				// gated — the client needs that keyframe.
-				if in_flight.load(Ordering::Relaxed) >= MAX_FRAMES_IN_FLIGHT {
+				// the encoder's reference state). Recovery frames (IDR / invalidation)
+				// are never gated — the client needs that recovery frame.
+				if !pending_recovery && in_flight.load(Ordering::Relaxed) >= MAX_FRAMES_IN_FLIGHT {
 					if last_drop_warn.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
 						// Batches waiting for the sender hold slots only until it takes them,
 						// so any queued batch means the socket isn't draining.
@@ -1168,7 +1451,7 @@ impl VideoPipelineInner {
 					Err(e) => tracing::warn!("Failed to encode frame: {e}"),
 				}
 
-				if !pending_idr {
+				if !pending_recovery {
 					last_frame_time = std::time::Instant::now();
 				}
 
@@ -1248,5 +1531,139 @@ mod tests {
 		let (fmt, vk) = drm_fourcc_to_input(0xDEADBEEF);
 		assert_eq!(fmt, RgbFormat::BGRx);
 		assert_eq!(vk, vk::Format::B8G8R8A8_UNORM);
+	}
+
+	#[tokio::test]
+	async fn static_screen_idr_and_invalidation_wake_within_5ms() {
+		use super::{EncodeWake, LatestFrameMailbox, ShutdownManager, wait_for_encode_work};
+		use tokio::sync::broadcast;
+
+		let mailbox = LatestFrameMailbox::<u32>::new();
+		let (_reset_tx, mut reset_rx) = broadcast::channel::<u32>(1);
+		let (idr_tx, mut idr_rx) = broadcast::channel::<()>(1);
+		let (inv_tx, mut inv_rx) = broadcast::channel::<(u32, u32)>(16);
+		let stop = ShutdownManager::new();
+		let mut last_frame_time = std::time::Instant::now();
+		let (mut reset_open, mut idr_open, mut inv_open) = (true, true, true);
+
+		// Inject RequestIdrFrame while wait_for_encode_work is idle on a static scene.
+		let idr_sender = tokio::spawn(async move {
+			tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+			let sent_at = std::time::Instant::now();
+			idr_tx.send(()).unwrap();
+			sent_at
+		});
+
+		let wake = wait_for_encode_work(
+			&mailbox,
+			|| Err::<u32, ()>(()),
+			&mut reset_rx,
+			&mut idr_rx,
+			&mut inv_rx,
+			&mut reset_open,
+			&mut idr_open,
+			&mut inv_open,
+			&stop,
+			&mut last_frame_time,
+		)
+		.await;
+		let woke_at = std::time::Instant::now();
+		let sent_at = idr_sender.await.unwrap();
+		let latency = woke_at.saturating_duration_since(sent_at);
+
+		match wake {
+			EncodeWake::Ready { frame, recovery } => {
+				assert!(frame.is_none(), "static scene should have no new frame");
+				assert!(recovery.idr_requested, "IDR request must be flagged");
+			},
+			_ => panic!("expected EncodeWake::Ready for IDR request"),
+		}
+		assert!(
+			latency < std::time::Duration::from_millis(5),
+			"IDR wakeup latency {latency:?} exceeded 5 ms"
+		);
+
+		// Inject InvalidateReferenceFrames on the same static scene.
+		let inv_sender = tokio::spawn(async move {
+			tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+			let sent_at = std::time::Instant::now();
+			inv_tx.send((10, 12)).unwrap();
+			sent_at
+		});
+
+		let wake = wait_for_encode_work(
+			&mailbox,
+			|| Err::<u32, ()>(()),
+			&mut reset_rx,
+			&mut idr_rx,
+			&mut inv_rx,
+			&mut reset_open,
+			&mut idr_open,
+			&mut inv_open,
+			&stop,
+			&mut last_frame_time,
+		)
+		.await;
+		let woke_at = std::time::Instant::now();
+		let sent_at = inv_sender.await.unwrap();
+		let latency = woke_at.saturating_duration_since(sent_at);
+
+		match wake {
+			EncodeWake::Ready { frame, recovery } => {
+				assert!(frame.is_none());
+				assert_eq!(recovery.invalidations, vec![10]);
+			},
+			_ => panic!("expected EncodeWake::Ready for invalidation request"),
+		}
+		assert!(
+			latency < std::time::Duration::from_millis(5),
+			"invalidation wakeup latency {latency:?} exceeded 5 ms"
+		);
+	}
+
+	#[tokio::test]
+	async fn capture_channel_drains_three_queued_frames_to_latest() {
+		use super::{EncodeWake, LatestFrameMailbox, ShutdownManager, wait_for_encode_work};
+		use std::collections::VecDeque;
+		use tokio::sync::broadcast;
+
+		// Simulate 3 frames queued in a pool_size = 3 capture channel.
+		let mailbox = LatestFrameMailbox::<u32>::new();
+		let mut queued: VecDeque<u32> = VecDeque::from([1, 2, 3]);
+		let (_reset_tx, mut reset_rx) = broadcast::channel::<u32>(1);
+		let (_idr_tx, mut idr_rx) = broadcast::channel::<()>(1);
+		let (_inv_tx, mut inv_rx) = broadcast::channel::<(u32, u32)>(16);
+		let stop = ShutdownManager::new();
+		let mut last_frame_time = std::time::Instant::now();
+		let (mut reset_open, mut idr_open, mut inv_open) = (true, true, true);
+
+		let wake = wait_for_encode_work(
+			&mailbox,
+			|| queued.pop_front().ok_or(()),
+			&mut reset_rx,
+			&mut idr_rx,
+			&mut inv_rx,
+			&mut reset_open,
+			&mut idr_open,
+			&mut inv_open,
+			&stop,
+			&mut last_frame_time,
+		)
+		.await;
+
+		match wake {
+			EncodeWake::Ready { frame, .. } => {
+				assert_eq!(frame, Some(3), "only the newest (3rd) frame must be encoded");
+			},
+			_ => panic!("expected EncodeWake::Ready with latest frame"),
+		}
+		assert!(queued.is_empty(), "all 2 older queued frames must be drained");
+
+		// Also verify LatestFrameMailbox itself evicts older frames when 3 arrive before take.
+		mailbox.offer(10);
+		mailbox.offer(20);
+		mailbox.offer(30);
+		assert_eq!(mailbox.try_take().unwrap(), Some(30));
+		assert_eq!(mailbox.try_take().unwrap(), None);
 	}
 }

@@ -9,7 +9,7 @@ use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode, PeerState};
 
 use self::input::gamepad::GamepadConfig;
 use self::{feedback::FeedbackCommand, input::InputHandler};
-use crate::crypto::{decrypt, encrypt};
+use crate::crypto::CachedAes128Gcm;
 use crate::session::SessionContext;
 use crate::session::SessionKeysReceiver;
 use crate::session::compositor::{
@@ -93,7 +93,7 @@ impl TryFrom<u16> for ControlMessageType {
 
 #[derive(Debug)]
 enum ControlMessage<'a> {
-	Encrypted(EncryptedControlMessage),
+	Encrypted(EncryptedControlMessage<'a>),
 	TerminationExtended,
 	RumbleData,
 	HdrMode,
@@ -149,12 +149,12 @@ impl<'a> ControlMessage<'a> {
 
 				let sequence_number = u32::from_le_bytes(buffer[4..8].try_into().unwrap());
 				Ok(Self::Encrypted(EncryptedControlMessage {
-					length,
+					_length: length,
 					sequence_number,
 					tag: buffer[8..8 + ENCRYPTION_TAG_LENGTH]
 						.try_into()
 						.map_err(|e| tracing::warn!("Failed to get tag from encrypted control message: {e}"))?,
-					payload: buffer[8 + ENCRYPTION_TAG_LENGTH..].to_vec(),
+					payload: &buffer[8 + ENCRYPTION_TAG_LENGTH..],
 				}))
 			},
 			ControlMessageType::Ping => Ok(Self::Ping),
@@ -203,28 +203,23 @@ impl<'a> ControlMessage<'a> {
 }
 
 #[derive(Debug)]
-struct EncryptedControlMessage {
-	length: u16,
+struct EncryptedControlMessage<'a> {
+	_length: u16,
 	sequence_number: u32,
 	tag: [u8; 16],
-	payload: Vec<u8>,
+	payload: &'a [u8],
 }
 
-impl EncryptedControlMessage {
-	fn as_bytes(&self) -> Vec<u8> {
-		let mut buffer = Vec::with_capacity(self.length as usize);
-
-		buffer.extend((ControlMessageType::Encrypted as u16).to_le_bytes());
-		buffer.extend(self.length.to_le_bytes());
-		buffer.extend(self.sequence_number.to_le_bytes());
-		buffer.extend(self.tag);
-		buffer.extend(&self.payload);
-
-		buffer
-	}
-}
-
-fn encode_control(key: &[u8], sequence_number: u32, payload: &[u8]) -> Result<Vec<u8>, ()> {
+/// Encode an encrypted control message into `out` (reusing its allocation) using
+/// a cached AES-128-GCM key schedule.
+fn encode_control_into(
+	cipher: &mut CachedAes128Gcm,
+	key_id: i64,
+	key: &[u8],
+	sequence_number: u32,
+	payload: &[u8],
+	out: &mut Vec<u8>,
+) -> Result<(), ()> {
 	let mut initialization_vector = [0u8; 12];
 	initialization_vector[0..4].copy_from_slice(&sequence_number.to_le_bytes());
 	initialization_vector[10] = b'H';
@@ -235,25 +230,32 @@ fn encode_control(key: &[u8], sequence_number: u32, payload: &[u8]) -> Result<Ve
 		return Err(());
 	}
 
-	let mut tag = [0u8; 16];
-	let payload = encrypt(payload, key, &initialization_vector, &mut tag)
-		.map_err(|e| tracing::warn!("Failed to encrypt control data: {e}"))?;
-
 	if payload.is_empty() {
 		tracing::warn!("Failed to encrypt control data.");
 		return Err(());
 	}
 
-	let message = EncryptedControlMessage {
-		length: std::mem::size_of::<u32>() as u16 // Sequence number.
-			 + ENCRYPTION_TAG_LENGTH as u16   // Tag.
-			 + payload.len() as u16, // Payload.
-		sequence_number,
-		tag,
-		payload,
-	};
+	let body_length = std::mem::size_of::<u32>() as u16 // Sequence number.
+		+ ENCRYPTION_TAG_LENGTH as u16                  // Tag.
+		+ payload.len() as u16; // Payload.
+	let header_len = 2 + 2 + 4 + ENCRYPTION_TAG_LENGTH;
 
-	Ok(message.as_bytes())
+	out.clear();
+	out.reserve(header_len + payload.len());
+	out.extend_from_slice(&(ControlMessageType::Encrypted as u16).to_le_bytes());
+	out.extend_from_slice(&body_length.to_le_bytes());
+	out.extend_from_slice(&sequence_number.to_le_bytes());
+	let tag_offset = out.len();
+	out.extend_from_slice(&[0u8; ENCRYPTION_TAG_LENGTH]);
+	let payload_offset = out.len();
+	out.extend_from_slice(payload);
+
+	let tag = cipher
+		.encrypt_in_place(key_id, key, &initialization_vector, &mut out[payload_offset..])
+		.map_err(|e| tracing::warn!("Failed to encrypt control data: {e}"))?;
+	out[tag_offset..tag_offset + ENCRYPTION_TAG_LENGTH].copy_from_slice(&tag);
+
+	Ok(())
 }
 
 /// Context passed to the control stream from Session.
@@ -408,42 +410,130 @@ fn build_termination_payload(error_code: u32) -> Vec<u8> {
 }
 
 /// Send an encrypted control packet to the connected peer if it exists and is connected.
+#[allow(clippy::too_many_arguments)]
 fn send_to_peer(
 	host: &mut Host,
 	peer_id: tokio_enet::PeerId,
-	key: &[u8],
+	cipher: &mut CachedAes128Gcm,
+	keys_rx: &SessionKeysReceiver,
 	sequence_number: u32,
 	payload: &[u8],
+	encrypt_buf: &mut Vec<u8>,
 	label: &str,
-) {
-	if let Ok(packet) = encode_control(key, sequence_number, payload)
+) -> bool {
+	let encode_ok = {
+		let keys = keys_rx.borrow();
+		encode_control_into(
+			cipher,
+			keys.remote_input_key_id,
+			&keys.remote_input_key,
+			sequence_number,
+			payload,
+			encrypt_buf,
+		)
+		.is_ok()
+	};
+	if encode_ok
 		&& let Some(peer) = host.peer_mut(peer_id)
 		&& peer.state() == PeerState::Connected
 	{
 		let _ = peer
-			.send(0, Packet::new(packet.as_slice(), PacketMode::ReliableSequenced))
+			.send(0, Packet::new(encrypt_buf.as_slice(), PacketMode::ReliableSequenced))
 			.map_err(|e| tracing::warn!("Failed to send {label} to peer: {e}"));
+		return true;
 	}
+	false
 }
 
 /// Build and send an HDR mode control message, then advance `sequence_number`.
+#[allow(clippy::too_many_arguments)]
 fn send_hdr_state(
 	host: &mut Host,
 	peer_id: tokio_enet::PeerId,
 	state: &HdrModeState,
-	key: &[u8],
+	cipher: &mut CachedAes128Gcm,
+	keys_rx: &SessionKeysReceiver,
 	sequence_number: &mut u32,
+	encrypt_buf: &mut Vec<u8>,
 	label: &str,
-) {
+) -> bool {
 	let metadata = if state.enabled {
 		Some(state.metadata.unwrap_or_else(HdrMetadata::fallback))
 	} else {
 		None
 	};
 	let payload = build_hdr_mode_payload(state.enabled, metadata.as_ref());
-	send_to_peer(host, peer_id, key, *sequence_number, &payload, label);
+	let sent = send_to_peer(
+		host,
+		peer_id,
+		cipher,
+		keys_rx,
+		*sequence_number,
+		&payload,
+		encrypt_buf,
+		label,
+	);
 	*sequence_number += 1;
 	tracing::debug!("Sent HDR mode ({label}) to client: enabled={}", state.enabled);
+	sent
+}
+
+/// Send one `FeedbackCommand` to the connected peer (if any), advancing `sequence_number`.
+#[allow(clippy::too_many_arguments)]
+fn send_feedback_command(
+	command: FeedbackCommand,
+	host: &mut Host,
+	connected_peer: Option<tokio_enet::PeerId>,
+	cipher: &mut CachedAes128Gcm,
+	keys_rx: &SessionKeysReceiver,
+	sequence_number: &mut u32,
+	encrypt_buf: &mut Vec<u8>,
+) -> bool {
+	let Some(peer_id) = connected_peer else {
+		return false;
+	};
+	tracing::debug!("Sending control feedback command: {command:?}");
+	let payload = command.as_packet();
+	let sent = send_to_peer(
+		host,
+		peer_id,
+		cipher,
+		keys_rx,
+		*sequence_number,
+		&payload,
+		encrypt_buf,
+		"feedback",
+	);
+	*sequence_number += 1;
+	sent
+}
+
+/// Drain all queued feedback commands from `feedback_rx` in a single pass.
+/// Returns the number of commands drained.
+#[allow(clippy::too_many_arguments)]
+fn drain_feedback_rx(
+	feedback_rx: &mut mpsc::Receiver<FeedbackCommand>,
+	host: &mut Host,
+	connected_peer: Option<tokio_enet::PeerId>,
+	cipher: &mut CachedAes128Gcm,
+	keys_rx: &SessionKeysReceiver,
+	sequence_number: &mut u32,
+	encrypt_buf: &mut Vec<u8>,
+) -> usize {
+	let mut count = 0;
+	while let Ok(command) = feedback_rx.try_recv() {
+		send_feedback_command(
+			command,
+			host,
+			connected_peer,
+			cipher,
+			keys_rx,
+			sequence_number,
+			encrypt_buf,
+		);
+		count += 1;
+	}
+	count
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -464,7 +554,7 @@ async fn run_control_loop(
 	let mut stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(stream_timeout);
 
 	// Create a channel over which we can receive feedback messages to send to the connected client.
-	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(10);
+	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(64);
 
 	// Sequence number of feedback messages.
 	let mut sequence_number = 0u32;
@@ -472,6 +562,11 @@ async fn run_control_loop(
 	let mut audio_triggered = false;
 	// Track which peer slot the client is connected to.
 	let mut connected_peer: Option<tokio_enet::PeerId> = None;
+
+	// Cached AES-128-GCM cipher and reusable buffers for control encryption/decryption.
+	let mut gcm_cipher = CachedAes128Gcm::new();
+	let mut encrypt_buf = Vec::with_capacity(256);
+	let mut decrypt_buf = Vec::with_capacity(256);
 
 	while !stop_session_manager.is_shutdown_triggered() {
 		// Check if the timeout has passed.
@@ -483,131 +578,197 @@ async fn run_control_loop(
 			break;
 		}
 
-		// Check for feedback messages.
-		if let Ok(command) = feedback_rx.try_recv()
-			&& let Some(peer_id) = connected_peer
-		{
-			tracing::debug!("Sending control feedback command: {command:?}");
-			let payload = command.as_packet();
-			let key = context.keys_rx.borrow().remote_input_key.clone();
-			send_to_peer(&mut host, peer_id, &key, sequence_number, &payload, "feedback");
-			sequence_number += 1;
-		}
+		// Drain all queued feedback commands on every pass.
+		let mut needs_flush = drain_feedback_rx(
+			&mut feedback_rx,
+			&mut host,
+			connected_peer,
+			&mut gcm_cipher,
+			&context.keys_rx,
+			&mut sequence_number,
+			&mut encrypt_buf,
+		) > 0;
 
-		match host
-			.service(Duration::from_millis(10))
-			.await
-			.map_err(|e| tracing::error!("Failure in enet host: {e}"))
-		{
-			Ok(Some(Event::Connect { peer_id, .. })) => {
-				connected_peer = Some(peer_id);
-			},
-			Ok(Some(Event::Disconnect { peer_id, .. })) => {
-				if connected_peer == Some(peer_id) {
-					connected_peer = None;
-				}
-			},
-			Ok(Some(Event::Receive { ref packet, .. })) => {
-				let mut control_message = match ControlMessage::from_bytes(packet.data()) {
-					Ok(control_message) => control_message,
-					Err(()) => break,
-				};
-				tracing::trace!("Received control message: {control_message:?}");
-
-				// First check for encrypted control messages and decrypt them.
-				let decrypted;
-				if let ControlMessage::Encrypted(message) = control_message {
-					let mut initialization_vector = [0u8; 12];
-					initialization_vector[0..4].copy_from_slice(&message.sequence_number.to_le_bytes());
-					initialization_vector[10] = b'C';
-					initialization_vector[11] = b'C';
-
-					let keys = &*context.keys_rx.borrow();
-					let decrypted_result = decrypt(
-						&message.payload,
-						&keys.remote_input_key,
-						&initialization_vector,
-						&message.tag,
-					);
-
-					decrypted = match decrypted_result {
-						Ok(decrypted) => decrypted,
-						Err(e) => {
-							tracing::warn!("Failed to decrypt control message: {:?}", e);
-							continue;
-						},
-					};
-
-					control_message = match ControlMessage::from_bytes(&decrypted) {
-						Ok(decrypted_message) => decrypted_message,
-						Err(()) => continue,
-					};
-
-					tracing::trace!("Decrypted control message: {control_message:?}");
-				}
-
-				match control_message {
-					ControlMessage::Encrypted(_) => {
-						unreachable!("Encrypted control messages should be decrypted already.")
-					},
-					ControlMessage::RequestIdrFrame => {
-						video_handle.request_idr_frame();
-					},
-					ControlMessage::InvalidateReferenceFrames { first, last } => {
-						video_handle.invalidate_reference_frames(first, last);
-					},
-					ControlMessage::StartB => {
-						video_handle.trigger();
-						if !audio_triggered {
-							audio_trigger.trigger();
-							audio_triggered = true;
-						}
-						send_hdr_mode = context.hdr;
-					},
-					ControlMessage::Ping => {
-						stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(stream_timeout);
-					},
-					ControlMessage::InputData(event) => {
-						let _ = input_handler.handle_raw_input(event, feedback_tx.clone()).await;
-					},
-					ControlMessage::HdrMode => {
-						tracing::info!("Received HdrMode toggle from client");
-					},
-					skipped_message => {
-						tracing::trace!("Skipped control message: {skipped_message:?}");
-					},
-				};
-			},
-			Ok(None) => (),
-			Err(_) => break,
-		}
-
-		// Send HDR mode notification after the host.service() match to avoid double mutable borrow.
+		// Send initial HDR mode notification if pending.
 		if send_hdr_mode {
 			send_hdr_mode = false;
 			if let Some(peer_id) = connected_peer {
 				let state = hdr_metadata_rx.borrow_and_update().clone();
-				let key = context.keys_rx.borrow().remote_input_key.clone();
 				tracing::info!("Informing client: HDR session");
-				send_hdr_state(&mut host, peer_id, &state, &key, &mut sequence_number, "initial");
+				needs_flush |= send_hdr_state(
+					&mut host,
+					peer_id,
+					&state,
+					&mut gcm_cipher,
+					&context.keys_rx,
+					&mut sequence_number,
+					&mut encrypt_buf,
+					"initial",
+				);
 			}
 		}
 
-		// Check for HDR metadata updates from the video pipeline.
+		// Check for any already-queued HDR metadata updates from the video pipeline.
 		if context.hdr
 			&& hdr_metadata_rx.has_changed().unwrap_or(false)
 			&& let Some(peer_id) = connected_peer
 		{
 			let state = hdr_metadata_rx.borrow_and_update().clone();
-			let key = context.keys_rx.borrow().remote_input_key.clone();
-			send_hdr_state(
+			needs_flush |= send_hdr_state(
 				&mut host,
 				peer_id,
 				&state,
-				&key,
+				&mut gcm_cipher,
+				&context.keys_rx,
 				&mut sequence_number,
+				&mut encrypt_buf,
 				"metadata update",
 			);
+		}
+
+		if needs_flush {
+			let _ = host.flush().await;
+		}
+
+		enum LoopWake {
+			Service(Result<Option<Event>, tokio_enet::Error>),
+			Feedback(FeedbackCommand),
+			HdrChanged,
+			Shutdown,
+		}
+
+		let wake = tokio::select! {
+			res = host.service(Duration::from_millis(10)) => LoopWake::Service(res),
+			Some(command) = feedback_rx.recv() => LoopWake::Feedback(command),
+			Ok(()) = hdr_metadata_rx.changed(), if context.hdr && connected_peer.is_some() => LoopWake::HdrChanged,
+			_ = stop_session_manager.wait_shutdown_triggered() => LoopWake::Shutdown,
+		};
+
+		match wake {
+			LoopWake::Shutdown => break,
+			LoopWake::Feedback(command) => {
+				send_feedback_command(
+					command,
+					&mut host,
+					connected_peer,
+					&mut gcm_cipher,
+					&context.keys_rx,
+					&mut sequence_number,
+					&mut encrypt_buf,
+				);
+				drain_feedback_rx(
+					&mut feedback_rx,
+					&mut host,
+					connected_peer,
+					&mut gcm_cipher,
+					&context.keys_rx,
+					&mut sequence_number,
+					&mut encrypt_buf,
+				);
+				let _ = host.flush().await;
+			},
+			LoopWake::HdrChanged => {
+				if let Some(peer_id) = connected_peer {
+					let state = hdr_metadata_rx.borrow_and_update().clone();
+					if send_hdr_state(
+						&mut host,
+						peer_id,
+						&state,
+						&mut gcm_cipher,
+						&context.keys_rx,
+						&mut sequence_number,
+						&mut encrypt_buf,
+						"metadata update",
+					) {
+						let _ = host.flush().await;
+					}
+				}
+			},
+			LoopWake::Service(service_res) => match service_res
+				.map_err(|e| tracing::error!("Failure in enet host: {e}"))
+			{
+				Ok(Some(Event::Connect { peer_id, .. })) => {
+					connected_peer = Some(peer_id);
+				},
+				Ok(Some(Event::Disconnect { peer_id, .. })) => {
+					if connected_peer == Some(peer_id) {
+						connected_peer = None;
+					}
+				},
+				Ok(Some(Event::Receive { ref packet, .. })) => {
+					let mut control_message = match ControlMessage::from_bytes(packet.data()) {
+						Ok(control_message) => control_message,
+						Err(()) => break,
+					};
+					tracing::trace!("Received control message: {control_message:?}");
+
+					// First check for encrypted control messages and decrypt them into the reusable buffer.
+					if let ControlMessage::Encrypted(message) = control_message {
+						let mut initialization_vector = [0u8; 12];
+						initialization_vector[0..4].copy_from_slice(&message.sequence_number.to_le_bytes());
+						initialization_vector[10] = b'C';
+						initialization_vector[11] = b'C';
+
+						let decrypted_result = {
+							let keys = context.keys_rx.borrow();
+							gcm_cipher.decrypt_into(
+								keys.remote_input_key_id,
+								&keys.remote_input_key,
+								&initialization_vector,
+								message.payload,
+								&message.tag,
+								&mut decrypt_buf,
+							)
+						};
+
+						if let Err(e) = decrypted_result {
+							tracing::warn!("Failed to decrypt control message: {:?}", e);
+							continue;
+						}
+
+						control_message = match ControlMessage::from_bytes(&decrypt_buf) {
+							Ok(decrypted_message) => decrypted_message,
+							Err(()) => continue,
+						};
+
+						tracing::trace!("Decrypted control message: {control_message:?}");
+					}
+
+					match control_message {
+						ControlMessage::Encrypted(_) => {
+							unreachable!("Encrypted control messages should be decrypted already.")
+						},
+						ControlMessage::RequestIdrFrame => {
+							video_handle.request_idr_frame();
+						},
+						ControlMessage::InvalidateReferenceFrames { first, last } => {
+							video_handle.invalidate_reference_frames(first, last);
+						},
+						ControlMessage::StartB => {
+							video_handle.trigger();
+							if !audio_triggered {
+								audio_trigger.trigger();
+								audio_triggered = true;
+							}
+							send_hdr_mode = context.hdr;
+						},
+						ControlMessage::Ping => {
+							stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(stream_timeout);
+						},
+						ControlMessage::InputData(event) => {
+							let _ = input_handler.handle_raw_input(event, feedback_tx.clone());
+						},
+						ControlMessage::HdrMode => {
+							tracing::info!("Received HdrMode toggle from client");
+						},
+						skipped_message => {
+							tracing::trace!("Skipped control message: {skipped_message:?}");
+						},
+					};
+				},
+				Ok(None) => (),
+				Err(_) => break,
+			},
 		}
 	}
 
@@ -618,13 +779,14 @@ async fn run_control_loop(
 	// client as a graceful shutdown so it does not display an error.
 	let termination_payload = build_termination_payload(0x80030023);
 	if let Some(peer_id) = connected_peer {
-		let key = context.keys_rx.borrow().remote_input_key.clone();
 		send_to_peer(
 			&mut host,
 			peer_id,
-			&key,
+			&mut gcm_cipher,
+			&context.keys_rx,
 			sequence_number,
 			&termination_payload,
+			&mut encrypt_buf,
 			"termination",
 		);
 	}
@@ -635,4 +797,92 @@ async fn run_control_loop(
 	// returns. Without this, the next session's control stream may
 	// fail to bind to the same port.
 	drop(host);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::crypto::encrypt;
+	use crate::session::SessionKeyData;
+	use crate::session::stream::control::feedback::RumbleCommand;
+	use std::time::Instant;
+
+	#[test]
+	fn encode_control_into_matches_legacy_wire_format() {
+		let key = [0x42u8; 16];
+		let sequence_number = 7u32;
+		let payload = build_termination_payload(0x80030023);
+
+		let mut iv = [0u8; 12];
+		iv[0..4].copy_from_slice(&sequence_number.to_le_bytes());
+		iv[10] = b'H';
+		iv[11] = b'C';
+
+		let mut legacy_tag = [0u8; 16];
+		let legacy_ct = encrypt(&payload, &key, &iv, &mut legacy_tag).unwrap();
+		let body_len = (4 + ENCRYPTION_TAG_LENGTH + legacy_ct.len()) as u16;
+		let mut expected = Vec::new();
+		expected.extend_from_slice(&(ControlMessageType::Encrypted as u16).to_le_bytes());
+		expected.extend_from_slice(&body_len.to_le_bytes());
+		expected.extend_from_slice(&sequence_number.to_le_bytes());
+		expected.extend_from_slice(&legacy_tag);
+		expected.extend_from_slice(&legacy_ct);
+
+		let mut cipher = CachedAes128Gcm::new();
+		let mut out = Vec::new();
+		encode_control_into(&mut cipher, 1, &key, sequence_number, &payload, &mut out).unwrap();
+		assert_eq!(out, expected);
+	}
+
+	#[tokio::test]
+	async fn feedback_burst_drains_in_single_pass_without_10ms_wait() {
+		let host_config = HostConfig {
+			address: Some("127.0.0.1:0".parse().unwrap()),
+			peer_count: 1,
+			channel_limit: 2,
+			..Default::default()
+		};
+		let mut host = Host::new(host_config).unwrap();
+		let (_keys_tx, keys_rx) = watch::channel(SessionKeyData {
+			remote_input_key: vec![0x33u8; 16],
+			remote_input_key_id: 1,
+		});
+		let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(64);
+		let mut cipher = CachedAes128Gcm::new();
+		let mut encrypt_buf = Vec::new();
+		let mut sequence_number = 0u32;
+
+		// Queue a burst of 15 feedback commands while host.service(10ms) would otherwise sleep.
+		let start = Instant::now();
+		let sender = tokio::spawn(async move {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+			for i in 0..15u16 {
+				feedback_tx
+					.try_send(FeedbackCommand::Rumble(RumbleCommand {
+						id: 0,
+						low_frequency: i * 100,
+						high_frequency: i * 100,
+					}))
+					.unwrap();
+			}
+		});
+
+		let mut drained = 0usize;
+		tokio::select! {
+			_ = host.service(Duration::from_millis(50)) => panic!("host.service should not time out before feedback_rx wakes"),
+			Some(first) = feedback_rx.recv() => {
+				send_feedback_command(first, &mut host, None, &mut cipher, &keys_rx, &mut sequence_number, &mut encrypt_buf);
+				drained += 1;
+				drained += drain_feedback_rx(&mut feedback_rx, &mut host, None, &mut cipher, &keys_rx, &mut sequence_number, &mut encrypt_buf);
+			}
+		}
+		let elapsed = start.elapsed();
+		sender.await.unwrap();
+
+		assert_eq!(drained, 15, "all 15 queued feedback commands must drain in one pass");
+		assert!(
+			elapsed < Duration::from_millis(20),
+			"feedback wake took {elapsed:?}, expected well under 50ms host.service timeout"
+		);
+	}
 }
