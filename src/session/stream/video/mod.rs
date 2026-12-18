@@ -15,6 +15,7 @@ mod gso_socket;
 mod packetizer;
 mod pipeline;
 mod shard_batch;
+pub mod transport_bench;
 use gso_socket::UdpGsoSocket;
 pub(crate) use pipeline::KcmpProbe;
 use pipeline::{MAX_FRAMES_IN_FLIGHT, PacketBatch, VideoPipeline};

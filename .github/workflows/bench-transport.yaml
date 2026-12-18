@@ -1,0 +1,60 @@
+name: Transport Benchmark
+
+on:
+  pull_request:
+    types: [ labeled ]
+  workflow_dispatch:
+    inputs:
+      pairs:
+        description: "Interleaved A/B pairs per preset"
+        default: "5"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: Loopback A/B Transport Benchmark
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'benchmark'
+
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: head, persist-credentials: false }
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: base
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./head/.github/actions/install-dependencies
+
+      - name: Build benchmark binaries
+        run: |
+          cargo build --manifest-path head/Cargo.toml --release -p moonshine-tools --bin moonshine-bench-transport
+          if [ -f base/tools/src/bin/bench_transport.rs ]; then
+            cargo build --manifest-path base/Cargo.toml --release -p moonshine-tools --bin moonshine-bench-transport
+          fi
+
+      - name: Run interleaved A/B benchmark
+        run: |
+          sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
+          mkdir -p bench-artifact
+          HEAD_BIN="$PWD/head/target/release/moonshine-bench-transport"
+          BASE_BIN="$PWD/base/target/release/moonshine-bench-transport"
+          [ -x "$BASE_BIN" ] || BASE_BIN="$HEAD_BIN"
+          python3 head/tools/verification/bench_ab.py \
+            --base-bin "$BASE_BIN" --head-bin "$HEAD_BIN" \
+            --pairs "${{ inputs.pairs || '5' }}" --presets "4k60,1440p120" \
+            --base-sha "${{ github.event.pull_request.base.sha || github.sha }}" \
+            --head-sha "${{ github.event.pull_request.head.sha || github.sha }}" \
+            --markdown-out bench-artifact/comment.md --json-out bench-artifact/results.json
+          cat bench-artifact/comment.md >> "$GITHUB_STEP_SUMMARY"
+          [ -n "${{ github.event.pull_request.number }}" ] && echo "${{ github.event.pull_request.number }}" > bench-artifact/pr-number.txt || true
+
+      - if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with: { name: transport-bench-comment, path: bench-artifact/, retention-days: 7 }
