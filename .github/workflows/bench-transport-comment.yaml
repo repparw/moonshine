@@ -15,67 +15,31 @@ jobs:
     if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
 
     steps:
-      - name: Download benchmark artifact
+      - name: Upsert sticky PR comment from artifact
         uses: actions/github-script@v7
         with:
           script: |
-            const artifacts = await github.rest.actions.listWorkflowRunArtifacts({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              run_id: context.payload.workflow_run.id,
+            const fs = require('fs');
+            const { execFileSync } = require('child_process');
+            const { data } = await github.rest.actions.listWorkflowRunArtifacts({
+              owner: context.repo.owner, repo: context.repo.repo, run_id: context.payload.workflow_run.id,
             });
-            const match = artifacts.data.artifacts.find(a => a.name === 'transport-bench-comment');
-            if (!match) {
-              core.info('No transport-bench-comment artifact found; skipping.');
-              return;
-            }
+            const match = data.artifacts.find(a => a.name === 'transport-bench-comment');
+            if (!match) return;
             const dl = await github.rest.actions.downloadArtifact({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              artifact_id: match.id,
-              archive_format: 'zip',
+              owner: context.repo.owner, repo: context.repo.repo, artifact_id: match.id, archive_format: 'zip',
             });
-            const fs = require('fs');
             fs.writeFileSync('bench-artifact.zip', Buffer.from(dl.data));
-
-      - name: Unzip artifact and post or update sticky PR comment
-        run: |
-          if [ -f bench-artifact.zip ]; then
-            unzip -o bench-artifact.zip -d bench-artifact
-          fi
-
-      - name: Upsert sticky PR comment
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            if (!fs.existsSync('bench-artifact/pr-number.txt') || !fs.existsSync('bench-artifact/comment.md')) {
-              core.info('Missing pr-number.txt or comment.md; skipping.');
-              return;
-            }
-            const prNumber = Number(fs.readFileSync('bench-artifact/pr-number.txt', 'utf8').trim());
+            execFileSync('unzip', ['-o', 'bench-artifact.zip', '-d', 'bench-artifact']);
+            if (!fs.existsSync('bench-artifact/pr-number.txt') || !fs.existsSync('bench-artifact/comment.md')) return;
+            const issue_number = Number(fs.readFileSync('bench-artifact/pr-number.txt', 'utf8').trim());
             const body = fs.readFileSync('bench-artifact/comment.md', 'utf8');
-            const marker = '<!-- moonshine-transport-bench -->';
-
             const comments = await github.paginate(github.rest.issues.listComments, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: prNumber,
-              per_page: 100,
+              owner: context.repo.owner, repo: context.repo.repo, issue_number, per_page: 100,
             });
-            const existing = comments.find(c => c.body && c.body.includes(marker));
+            const existing = comments.find(c => c.body && c.body.includes('<!-- moonshine-transport-bench -->'));
             if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existing.id,
-                body,
-              });
+              await github.rest.issues.updateComment({ owner: context.repo.owner, repo: context.repo.repo, comment_id: existing.id, body });
             } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: prNumber,
-                body,
-              });
+              await github.rest.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number, body });
             }
