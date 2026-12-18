@@ -246,6 +246,11 @@ impl GamepadUpdate {
 	pub fn button_flags(&self) -> u32 {
 		self.button_flags
 	}
+
+	#[cfg(test)]
+	pub fn left_stick(&self) -> (i16, i16) {
+		self.left_stick
+	}
 }
 
 #[derive(Debug)]
@@ -388,7 +393,7 @@ impl Gamepad {
 					let feedback_tx = feedback_tx.clone();
 					let index = info.index;
 					move |r, g, b| {
-						let _ = feedback_tx.blocking_send(FeedbackCommand::SetLed(SetLedCommand {
+						let _ = feedback_tx.try_send(FeedbackCommand::SetLed(SetLedCommand {
 							id: index as u16,
 							rgb: (r as u8, g as u8, b as u8),
 						}));
@@ -415,7 +420,7 @@ impl Gamepad {
 
 						// tracing::info!("Trigger effect: {:?} {:?} {:?} {:?}", type_left, type_right, left, right);
 
-						let _ = feedback_tx.blocking_send(FeedbackCommand::TriggerEffect(TriggerEffectCommand {
+						let _ = feedback_tx.try_send(FeedbackCommand::TriggerEffect(TriggerEffectCommand {
 							id: index as u16,
 							trigger_event_flags,
 							type_left,
@@ -427,20 +432,16 @@ impl Gamepad {
 				});
 
 				// Enable gyro and accelerometer events.
-				let _ = feedback_tx
-					.send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
-						id: info.index as u16,
-						report_rate: 100,
-						motion_type: JoypadMotionType::ACCELERATION as u8,
-					}))
-					.await;
-				let _ = feedback_tx
-					.send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
-						id: info.index as u16,
-						report_rate: 100,
-						motion_type: JoypadMotionType::GYROSCOPE as u8,
-					}))
-					.await;
+				let _ = feedback_tx.try_send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
+					id: info.index as u16,
+					report_rate: 100,
+					motion_type: JoypadMotionType::ACCELERATION as u8,
+				}));
+				let _ = feedback_tx.try_send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
+					id: info.index as u16,
+					report_rate: 100,
+					motion_type: JoypadMotionType::GYROSCOPE as u8,
+				}));
 
 				Joypad::PS5(gamepad)
 			},
@@ -453,7 +454,7 @@ impl Gamepad {
 		gamepad.set_on_rumble({
 			let index = info.index;
 			move |low_frequency, high_frequency| {
-				let _ = feedback_tx_for_rumble.blocking_send(FeedbackCommand::Rumble(RumbleCommand {
+				let _ = feedback_tx_for_rumble.try_send(FeedbackCommand::Rumble(RumbleCommand {
 					id: index as u16,
 					low_frequency: low_frequency as u16,
 					high_frequency: high_frequency as u16,
