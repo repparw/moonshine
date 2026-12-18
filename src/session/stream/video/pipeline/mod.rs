@@ -23,7 +23,7 @@ use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeSta
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
 
-use crate::session::stream::video::packetizer::Packetizer;
+use crate::session::stream::video::packetizer::{FrameType, Packetizer};
 use crate::session::stream::video::shard_batch::ShardBatch;
 use crate::session::stream::video::{
 	FrameStats, VideoChromaSampling, VideoDynamicRange, VideoFormat, VideoStreamConfig, VideoStreamContext,
@@ -257,6 +257,8 @@ struct FrameContext {
 	inject_hdr: bool,
 	/// HDR mastering metadata to inject, if any.
 	hdr_metadata: Option<HdrMetadata>,
+	/// Whether reference frame invalidation was applied to this frame.
+	ref_frame_invalidated: bool,
 }
 
 /// Message from the encoding thread to the packet consumer thread, in
@@ -435,9 +437,11 @@ async fn run_packet_consumer(
 		let processing_latency = t_start.duration_since(frame_context.created_at);
 		let latency_100us = (processing_latency.as_micros() / 100).min(u16::MAX as u128) as u16;
 
+		let frame_type = FrameType::from_encode(is_key_frame, frame_context.ref_frame_invalidated);
+
 		let shards = match packetizer.packetize(
 			&packet.data,
-			is_key_frame,
+			frame_type,
 			ctx.packet_size,
 			ctx.minimum_fec_packets,
 			config.fec_percentage,
@@ -829,6 +833,12 @@ impl VideoPipelineInner {
 			metadata: None,
 		};
 
+		// Set when `encoder.invalidate_reference_frames` has been called and
+		// cleared when the next frame is submitted to the encoder. Kept across
+		// loop iterations so a capture timeout or pre-encode drop cannot lose
+		// the flag before the invalidated frame is encoded.
+		let mut pending_rfi = false;
+
 		while !stop_session_manager.is_shutdown_triggered() {
 			let mut pending_idr = false;
 
@@ -891,6 +901,7 @@ impl VideoPipelineInner {
 							"Reference frame invalidation requested from client frame {first} (display order {first_display_order})"
 						);
 						encoder.invalidate_reference_frames(first_display_order);
+						pending_rfi = true;
 					},
 					Err(broadcast::error::TryRecvError::Lagged(n)) => {
 						// Missed some loss reports; force an IDR to be safe.
@@ -907,16 +918,17 @@ impl VideoPipelineInner {
 				Ok(frame) => Some(frame),
 				Err(ferriscope::RecvTimeoutError::Timeout) => {
 					// No frame received within timeout.
-					// If we have a pending IDR request, re-encode the last frame,
+					// If we have a pending IDR or RFI request, re-encode the last frame,
 					// which the encoder still holds in its input image.
-					if pending_idr && has_encoded {
-						tracing::debug!("Re-encoding last frame for IDR request (no re-import)");
-						// Use current time as created_at for the re-encoded IDR (no actual frame).
+					if (pending_idr || pending_rfi) && has_encoded {
+						tracing::debug!("Re-encoding last frame for recovery request (no re-import)");
+						// Use current time as created_at for the re-encoded frame (no actual frame).
 						let now = std::time::Instant::now();
 						match encoder.repeat() {
 							Ok(future) => {
 								let submitted_at = std::time::Instant::now();
 								let inject_hdr = is_hdr(&encoder);
+								let ref_frame_invalidated = std::mem::take(&mut pending_rfi);
 								let frame_context = FrameContext {
 									created_at: now,
 									sequence: None,
@@ -927,6 +939,7 @@ impl VideoPipelineInner {
 									submitted_at,
 									inject_hdr,
 									hdr_metadata: last_hdr_state.metadata,
+									ref_frame_invalidated,
 								};
 								// Count this frame in flight; released when the network sender takes
 								// it or the consumer drops it.
@@ -1128,6 +1141,7 @@ impl VideoPipelineInner {
 						// consumer thread, which awaits the future, injects HDR SEI if
 						// needed, packetizes and sends it, and records stats.
 						let inject_hdr = is_hdr(&encoder);
+						let ref_frame_invalidated = std::mem::take(&mut pending_rfi);
 						let frame_context = FrameContext {
 							created_at: captured_at,
 							sequence: Some(sequence),
@@ -1138,6 +1152,7 @@ impl VideoPipelineInner {
 							submitted_at: t4_encoded,
 							inject_hdr,
 							hdr_metadata: last_hdr_state.metadata,
+							ref_frame_invalidated,
 						};
 						// Count this frame in flight; released when the network sender takes
 						// it or the consumer drops it.
