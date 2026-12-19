@@ -1307,9 +1307,6 @@ name = "fec-rs"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a86d2bb0db9647ee5dece2ea54a808c14428db009ad751f95b091598835cd0b"
-dependencies = [
- "rayon",
-]
 
 [[package]]
 name = "ferriscope"
