@@ -608,7 +608,7 @@ impl RtspServer {
 	}
 }
 
-fn format_sdp_description(
+pub(crate) fn format_sdp_description(
 	capabilities: u8,
 	encryption_flags_supported: u8,
 	surround_params: Option<SurroundParams>,

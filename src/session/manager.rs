@@ -455,21 +455,20 @@ impl SessionManager {
 			return Err(());
 		}
 
-		let Some(SessionState::Active(active)) = guard.session.as_mut() else {
+		let SessionManagerInner { session, keys_tx, .. } = &mut *guard;
+
+		let Some(SessionState::Active(active)) = session.as_mut() else {
 			tracing::warn!("No active streaming session to update keys for.");
 			return Err(());
 		};
 
-		if let Some(sp) = surround_params {
-			active.context_mut().surround_params = Some(sp);
-		}
-
-		if let Some(keys_tx) = &guard.keys_tx {
-			keys_tx.send_replace(keys);
-		} else {
+		let Some(keys_tx) = keys_tx.as_ref() else {
 			tracing::warn!("Active streaming session has no key sender; rejecting resume.");
 			return Err(());
-		}
+		};
+
+		active.context_mut().surround_params = surround_params;
+		keys_tx.send_replace(keys);
 
 		Ok(())
 	}
@@ -552,5 +551,129 @@ async fn wait_for_session_shutdown(
 			let _ = shutdown.trigger_shutdown(ShutdownReason::SessionManagerShutdown);
 			Err(())
 		},
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::rtsp::format_sdp_description;
+	use crate::session::ActiveSession;
+	use crate::session::application::ApplicationConfig;
+	use crate::session::stream::audio::{AudioChannels, AudioConfig, OPUS_HIGH_SURROUND51};
+
+	fn describe_51_params(surround_params: Option<SurroundParams>) -> Vec<String> {
+		format_sdp_description(3, 5, surround_params)
+			.lines()
+			.filter_map(|line| line.strip_prefix("a=fmtp:97 surround-params="))
+			.filter(|val| val.starts_with('6'))
+			.map(str::to_string)
+			.collect()
+	}
+
+	#[tokio::test]
+	async fn resume_without_valid_surround_params_clears_previous_override() {
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::new(
+			CompositorConfig::default(),
+			VideoStreamConfig::default(),
+			AudioStreamConfig::default(),
+			ControlStreamConfig::default(),
+			"127.0.0.1".to_string(),
+			10,
+			false,
+			shutdown,
+		)
+		.unwrap();
+
+		let initial_keys = SessionKeyData {
+			remote_input_key: vec![1; 16],
+			remote_input_key_id: 1,
+		};
+		let (keys_tx, keys_rx) = watch::channel(initial_keys);
+		let custom_51 = SurroundParams::parse_optional(Some("642014523")).unwrap();
+
+		{
+			let mut guard = manager.inner.lock().await;
+			guard.keys_tx = Some(keys_tx);
+			guard.session = Some(SessionState::Active(ActiveSession::dummy(SessionContext {
+				application: ApplicationConfig::default(),
+				application_id: 1,
+				resolution: (1920, 1080),
+				refresh_rate: 60,
+				keys: SessionKeys::Rx(keys_rx.clone()),
+				audio_channels: AudioChannels::Surround51,
+				audio_channel_mask: 0x3F,
+				surround_params: Some(custom_51),
+				hdr: false,
+			})));
+		}
+
+		// Initial launch with custom 5.1 surroundParams=642014523 uses the override in DESCRIBE and AudioConfig.
+		let ctx = manager.get_session_context().await.unwrap().unwrap();
+		assert_eq!(ctx.surround_params, Some(custom_51));
+		assert_eq!(describe_51_params(ctx.surround_params), vec!["642014235", "642014523"]);
+		let initial_audio =
+			AudioConfig::from_channels_with_surround_params(AudioChannels::Surround51, 0x3F, true, ctx.surround_params);
+		assert_eq!(initial_audio.stream_config.streams, 4);
+		assert_eq!(initial_audio.stream_config.coupled_streams, 2);
+		assert_eq!(&initial_audio.stream_config.mapping[..6], &[0, 1, 4, 5, 2, 3]);
+
+		// Resume without surroundParams clears the previous override so DESCRIBE and AudioConfig fall back to default.
+		manager
+			.update_keys(
+				SessionKeyData {
+					remote_input_key: vec![2; 16],
+					remote_input_key_id: 2,
+				},
+				SurroundParams::parse_optional(None),
+			)
+			.await
+			.unwrap();
+		assert_eq!(keys_rx.borrow().remote_input_key_id, 2);
+
+		let ctx = manager.get_session_context().await.unwrap().unwrap();
+		assert_eq!(ctx.surround_params, None);
+		assert_eq!(describe_51_params(ctx.surround_params), vec!["642014235", "660012345"]);
+		let fallback_audio =
+			AudioConfig::from_channels_with_surround_params(AudioChannels::Surround51, 0x3F, true, ctx.surround_params);
+		assert_eq!(fallback_audio.stream_config, OPUS_HIGH_SURROUND51);
+
+		// Resume with a valid override again, then resume with a malformed value — malformed also clears back to default.
+		manager
+			.update_keys(
+				SessionKeyData {
+					remote_input_key: vec![3; 16],
+					remote_input_key_id: 3,
+				},
+				SurroundParams::parse_optional(Some("642014523")),
+			)
+			.await
+			.unwrap();
+		assert_eq!(
+			manager.get_session_context().await.unwrap().unwrap().surround_params,
+			Some(custom_51)
+		);
+
+		manager
+			.update_keys(
+				SessionKeyData {
+					remote_input_key: vec![4; 16],
+					remote_input_key_id: 4,
+				},
+				SurroundParams::parse_optional(Some("malformed")),
+			)
+			.await
+			.unwrap();
+		assert_eq!(keys_rx.borrow().remote_input_key_id, 4);
+
+		let ctx = manager.get_session_context().await.unwrap().unwrap();
+		assert_eq!(ctx.surround_params, None);
+		assert_eq!(describe_51_params(ctx.surround_params), vec!["642014235", "660012345"]);
+		let malformed_fallback_audio =
+			AudioConfig::from_channels_with_surround_params(AudioChannels::Surround51, 0x3F, true, ctx.surround_params);
+		assert_eq!(malformed_fallback_audio.stream_config, OPUS_HIGH_SURROUND51);
+
+		manager.stop_session().await.unwrap();
 	}
 }

@@ -339,6 +339,16 @@ pub(crate) struct ActiveSession {
 }
 
 impl ActiveSession {
+	#[cfg(test)]
+	pub(crate) fn dummy(context: SessionContext) -> Self {
+		Self {
+			context,
+			_application: Application::dummy(),
+			video_handle: VideoStreamHandle::dummy(),
+			sleep_inhibitor: None,
+		}
+	}
+
 	pub(crate) fn context(&self) -> &SessionContext {
 		&self.context
 	}
