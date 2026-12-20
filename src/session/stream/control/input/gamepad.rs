@@ -58,7 +58,7 @@ pub struct GamepadConfig {
 	pub home_button: HomeButtonConfig,
 }
 
-#[derive(Debug, FromRepr)]
+#[derive(Clone, Copy, Debug, FromRepr)]
 #[repr(u8)]
 pub(crate) enum GamepadKind {
 	Unknown = 0x00,
@@ -95,7 +95,7 @@ enum GamepadCapability {
 	_RgbLed = 0x80,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct GamepadInfo {
 	pub index: u8,
 	kind: GamepadKind,
@@ -187,7 +187,7 @@ impl GamepadTouch {
 	}
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct GamepadUpdate {
 	pub index: u16,
 	pub active_gamepad_mask: u16,
