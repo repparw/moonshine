@@ -309,12 +309,33 @@ enum SinkCancelReason {
 	Shutdown,
 }
 
+/// Sends a contiguous slice of equal-sized shards to a client UDP address.
+trait ShardSliceSender {
+	async fn send_slice(&self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32;
+}
+
+impl ShardSliceSender for UdpGsoSocket {
+	async fn send_slice(&self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32 {
+		UdpGsoSocket::send_slice(self, bytes, shard_size, addr).await
+	}
+}
+
+/// Wait until `client_rx` publishes a `reset_epoch` greater than `frame_epoch`.
+///
+/// If the sender is dropped before that happens, this pends forever so shutdown
+/// cancellation (not reset cancellation) handles the exit.
+async fn wait_for_epoch_advance(client_rx: &mut watch::Receiver<ClientEndpoint>, frame_epoch: u32) {
+	if client_rx.wait_for(|ep| ep.reset_epoch > frame_epoch).await.is_err() {
+		std::future::pending::<()>().await;
+	}
+}
+
 /// Streams each block's data and parity shard slices directly over UDP GSO to
 /// the active client address while honoring `reset_epoch` and shutdown
 /// cancellation.
-struct UdpShardSink<'a> {
-	socket: &'a UdpGsoSocket,
-	client_rx: &'a watch::Receiver<ClientEndpoint>,
+struct UdpShardSink<'a, S = UdpGsoSocket> {
+	socket: &'a S,
+	client_rx: &'a mut watch::Receiver<ClientEndpoint>,
 	stop_session_manager: &'a ShutdownManager<SessionShutdownReason>,
 	frame_epoch: u32,
 	last_send_warn: &'a mut Option<std::time::Instant>,
@@ -322,13 +343,13 @@ struct UdpShardSink<'a> {
 	cancel_reason: Option<SinkCancelReason>,
 }
 
-impl ShardSink for UdpShardSink<'_> {
+impl<S: ShardSliceSender> ShardSink for UdpShardSink<'_, S> {
 	async fn send_shards(&mut self, bytes: &[u8], shard_size: usize) -> Result<(), ()> {
 		if self.stop_session_manager.is_shutdown_triggered() {
 			self.cancel_reason = Some(SinkCancelReason::Shutdown);
 			return Err(());
 		}
-		let endpoint = *self.client_rx.borrow();
+		let endpoint = *self.client_rx.borrow_and_update();
 		// Frames from before a resume's reset would reach the new client with
 		// old frame numbers, making it drop the reset frames as stale.
 		if self.frame_epoch < endpoint.reset_epoch {
@@ -339,13 +360,22 @@ impl ShardSink for UdpShardSink<'_> {
 			return Ok(());
 		};
 
-		// Sends are wrapped in wrap_cancel so a socket that stops draining
-		// cannot block session shutdown.
+		// Race the GSO send against both shutdown and reset-epoch advances so a
+		// stalled socket cannot block session shutdown or keep sending stale
+		// chunks to an old address after a client resumes.
 		let t_send = std::time::Instant::now();
-		let result = self
-			.stop_session_manager
-			.wrap_cancel(self.socket.send_slice(bytes, shard_size, addr))
-			.await;
+		let result = tokio::select! {
+			biased;
+			_ = self.stop_session_manager.wait_shutdown_triggered() => {
+				Err(SinkCancelReason::Shutdown)
+			}
+			_ = wait_for_epoch_advance(self.client_rx, self.frame_epoch) => {
+				Err(SinkCancelReason::Reset)
+			}
+			failed_chunks = self.socket.send_slice(bytes, shard_size, addr) => {
+				Ok(failed_chunks)
+			}
+		};
 		self.send_dur += t_send.elapsed();
 
 		match result {
@@ -360,8 +390,8 @@ impl ShardSink for UdpShardSink<'_> {
 				}
 				Ok(())
 			},
-			Err(_) => {
-				self.cancel_reason = Some(SinkCancelReason::Shutdown);
+			Err(reason) => {
+				self.cancel_reason = Some(reason);
 				Err(())
 			},
 		}
@@ -386,7 +416,7 @@ impl ShardSink for UdpShardSink<'_> {
 async fn run_packet_consumer(
 	mut ctx_rx: mpsc::Receiver<ConsumerMessage>,
 	socket: Arc<UdpGsoSocket>,
-	client_rx: watch::Receiver<ClientEndpoint>,
+	mut client_rx: watch::Receiver<ClientEndpoint>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	stats_tx: broadcast::Sender<FrameStats>,
 	in_flight: Arc<AtomicUsize>,
@@ -492,8 +522,8 @@ async fn run_packet_consumer(
 
 		let _sending = SendingGuard::enter(&sending_to_socket);
 		let mut sink = UdpShardSink {
-			socket: &socket,
-			client_rx: &client_rx,
+			socket: socket.as_ref(),
+			client_rx: &mut client_rx,
 			stop_session_manager: &stop_session_manager,
 			frame_epoch: reset_epoch,
 			last_send_warn: &mut last_send_warn,
@@ -1327,7 +1357,7 @@ mod tests {
 
 		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
 		let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let (client_tx, client_rx) = watch::channel(ClientEndpoint {
+		let (client_tx, mut client_rx) = watch::channel(ClientEndpoint {
 			addr: Some(receiver.local_addr().unwrap()),
 			reset_epoch: 1,
 		});
@@ -1335,7 +1365,7 @@ mod tests {
 		let mut last_send_warn = None;
 		let mut sink = UdpShardSink {
 			socket: &socket,
-			client_rx: &client_rx,
+			client_rx: &mut client_rx,
 			stop_session_manager: &stop,
 			frame_epoch: 0,
 			last_send_warn: &mut last_send_warn,
@@ -1350,6 +1380,112 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn udp_shard_sink_cancels_mid_slice_on_epoch_advance() {
+		use super::{ClientEndpoint, InFlightGuard, Packetizer, ShardSliceSender, SinkCancelReason, UdpShardSink};
+		use crate::session::manager::SessionShutdownReason;
+		use async_shutdown::ShutdownManager;
+		use std::net::SocketAddr;
+		use std::sync::Arc;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use tokio::sync::{Notify, watch};
+
+		struct GatedSliceSender {
+			shards_per_chunk: usize,
+			chunks_sent: Arc<AtomicUsize>,
+			entered_mid_slice: Arc<Notify>,
+			gate: Arc<Notify>,
+		}
+
+		impl ShardSliceSender for GatedSliceSender {
+			async fn send_slice(&self, bytes: &[u8], shard_size: usize, _addr: SocketAddr) -> u32 {
+				let chunk_bytes = self.shards_per_chunk * shard_size;
+				for (idx, _chunk) in bytes.chunks(chunk_bytes).enumerate() {
+					if idx == 1 {
+						self.entered_mid_slice.notify_one();
+						self.gate.notified().await;
+					}
+					self.chunks_sent.fetch_add(1, Ordering::SeqCst);
+				}
+				0
+			}
+		}
+
+		let old_addr: SocketAddr = "127.0.0.1:47998".parse().unwrap();
+		let new_addr: SocketAddr = "127.0.0.1:47999".parse().unwrap();
+		let (client_tx, mut client_rx) = watch::channel(ClientEndpoint {
+			addr: Some(old_addr),
+			reset_epoch: 0,
+		});
+		let stop = ShutdownManager::<SessionShutdownReason>::new();
+		let in_flight = Arc::new(AtomicUsize::new(1));
+		let chunks_sent = Arc::new(AtomicUsize::new(0));
+		let entered_mid_slice = Arc::new(Notify::new());
+		let gate = Arc::new(Notify::new());
+
+		let (_, keys_rx) = watch::channel(crate::session::SessionKeyData {
+			remote_input_key: vec![0x42; 16],
+			remote_input_key_id: 1,
+		});
+		let mut packetizer = Packetizer::new(false, keys_rx);
+
+		let task = tokio::spawn({
+			let in_flight = in_flight.clone();
+			let chunks_sent = chunks_sent.clone();
+			let entered_mid_slice = entered_mid_slice.clone();
+			let gate = gate.clone();
+			async move {
+				let _in_flight_slot = InFlightGuard(in_flight);
+				let sender = GatedSliceSender {
+					shards_per_chunk: 2,
+					chunks_sent,
+					entered_mid_slice,
+					gate,
+				};
+				let mut last_send_warn = None;
+				let mut sink = UdpShardSink {
+					socket: &sender,
+					client_rx: &mut client_rx,
+					stop_session_manager: &stop,
+					frame_epoch: 0,
+					last_send_warn: &mut last_send_warn,
+					send_dur: std::time::Duration::ZERO,
+					cancel_reason: None,
+				};
+				// Large enough for multiple data chunks (and parity shards) so
+				// the first `send_slice` suspends after chunk 0.
+				let payload = vec![0xAB; 2000];
+				let mut seq = 1u32;
+				let result = packetizer
+					.packetize_streaming(&payload, false, 200, 2, 20, 1, &mut seq, 0, 0, &mut sink)
+					.await;
+				assert!(result.is_err());
+				assert_eq!(sink.cancel_reason, Some(SinkCancelReason::Reset));
+			}
+		});
+
+		tokio::time::timeout(std::time::Duration::from_secs(1), entered_mid_slice.notified())
+			.await
+			.expect("send_slice did not reach mid-slice gate");
+		assert_eq!(chunks_sent.load(Ordering::SeqCst), 1);
+		assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+
+		// Publish a resume with a new epoch while `send_slice` is blocked on
+		// `gate` (intentionally never notified).
+		client_tx.send_replace(ClientEndpoint {
+			addr: Some(new_addr),
+			reset_epoch: 1,
+		});
+
+		tokio::time::timeout(std::time::Duration::from_secs(1), task)
+			.await
+			.expect("blocked send_slice was not cancelled on epoch advance")
+			.unwrap();
+		assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+		assert_eq!(chunks_sent.load(Ordering::SeqCst), 1);
+		drop(gate);
+	}
+
+	#[tokio::test]
 	async fn udp_shard_sink_cancels_on_shutdown() {
 		use super::{ClientEndpoint, ShardSink, SinkCancelReason, UdpGsoSocket, UdpShardSink};
 		use crate::session::manager::SessionShutdownReason;
@@ -1358,7 +1494,7 @@ mod tests {
 
 		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
 		let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let (_client_tx, client_rx) = watch::channel(ClientEndpoint {
+		let (_client_tx, mut client_rx) = watch::channel(ClientEndpoint {
 			addr: Some(receiver.local_addr().unwrap()),
 			reset_epoch: 0,
 		});
@@ -1367,7 +1503,7 @@ mod tests {
 		let mut last_send_warn = None;
 		let mut sink = UdpShardSink {
 			socket: &socket,
-			client_rx: &client_rx,
+			client_rx: &mut client_rx,
 			stop_session_manager: &stop,
 			frame_epoch: 0,
 			last_send_warn: &mut last_send_warn,
