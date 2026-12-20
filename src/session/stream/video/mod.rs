@@ -283,6 +283,18 @@ pub(crate) struct VideoStreamHandle {
 }
 
 impl VideoStreamHandle {
+	#[cfg(test)]
+	pub(crate) fn dummy() -> Self {
+		let (idr_tx, _) = broadcast::channel(1);
+		let (invalidate_tx, _) = broadcast::channel(1);
+		Self {
+			start: StartSignal::new(),
+			idr_tx,
+			invalidate_tx,
+			resume_pending: Arc::new(AtomicBool::new(false)),
+		}
+	}
+
 	/// Signal the video pipeline and packet handler to begin processing.
 	pub fn trigger(&self) {
 		self.start.trigger();

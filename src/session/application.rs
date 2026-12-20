@@ -206,6 +206,14 @@ impl Application {
 			exit_monitor: Some(exit_monitor),
 		})
 	}
+	#[cfg(test)]
+	pub(crate) fn dummy() -> Self {
+		Self {
+			unit_name: String::new(),
+			config: ApplicationConfig::default(),
+			exit_monitor: None,
+		}
+	}
 }
 
 impl Drop for Application {
@@ -213,6 +221,10 @@ impl Drop for Application {
 		tracing::info!("Application '{}' is exiting.", self.config.title);
 		if let Some(handle) = self.exit_monitor.take() {
 			handle.abort();
+		}
+
+		if self.unit_name.is_empty() {
+			return;
 		}
 
 		// Unfortunately we have no `drop_async` yet, so we must spawn an async runtime to call stop_unit.

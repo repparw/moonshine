@@ -9,6 +9,7 @@ use crate::session::stream::StartSignal;
 use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::AudioStream;
 use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::audio::SurroundParams;
 use crate::session::stream::control::ControlStream;
 use crate::session::stream::control::ControlStreamContext;
 use crate::session::stream::video::FrameStats;
@@ -99,6 +100,9 @@ pub struct SessionContext {
 
 	/// Audio channel mask.
 	pub audio_channel_mask: u32,
+
+	/// Optional client-requested Opus multistream layout (`surroundParams`).
+	pub surround_params: Option<SurroundParams>,
 
 	/// If true, the compositor will be launched with HDR support.
 	pub hdr: bool,
@@ -335,8 +339,22 @@ pub(crate) struct ActiveSession {
 }
 
 impl ActiveSession {
+	#[cfg(test)]
+	pub(crate) fn dummy(context: SessionContext) -> Self {
+		Self {
+			context,
+			_application: Application::dummy(),
+			video_handle: VideoStreamHandle::dummy(),
+			sleep_inhibitor: None,
+		}
+	}
+
 	pub(crate) fn context(&self) -> &SessionContext {
 		&self.context
+	}
+
+	pub(crate) fn context_mut(&mut self) -> &mut SessionContext {
+		&mut self.context
 	}
 
 	/// Arm a video stream reset (frame counters + forced IDR) for a resuming client.
