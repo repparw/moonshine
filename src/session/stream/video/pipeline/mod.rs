@@ -41,8 +41,8 @@ use pixelforge::{
 	RateControl, RgbFormat, RgbSource, Source, StreamColor, VideoContext,
 };
 
-/// Maximum number of frames in flight (submitted to the encoder but not yet
-/// taken by the network sender) before we start dropping new captures.
+/// Maximum number of frames in flight (submitted to the encoder and not yet
+/// finished sending) before we start dropping new captures.
 ///
 /// This is the pipeline's backpressure policy, chosen for low latency: rather
 /// than block the encoding thread and let already-captured frames queue up
@@ -55,9 +55,10 @@ use pixelforge::{
 /// GPU fed plus one slot of slack, bounding added latency to ~3 frames.
 ///
 /// This bounds queueing inside the application only. A frame leaves the count
-/// when the sender takes it, before it is written to the socket, so data the
-/// socket and the kernel below it still hold isn't counted here; the socket's
-/// share is bounded by its send buffer (see `VideoStreamConfig::send_buffer_size`).
+/// when the consumer finishes its final UDP GSO or browser sink send (or
+/// cancels/drops the frame), so data already accepted by the kernel socket send
+/// buffer isn't counted here; the socket's share is bounded by its send buffer
+/// (see `VideoStreamConfig::send_buffer_size`).
 pub(super) const MAX_FRAMES_IN_FLIGHT: usize = 3;
 
 /// Map a DRM fourcc format code to the corresponding pixelforge RgbFormat
@@ -306,19 +307,20 @@ impl Drop for InFlightGuard {
 	}
 }
 
-/// Marks `sending_to_socket` true while the consumer is actively streaming a
-/// frame over UDP or awaiting browser sink backpressure, resetting it on drop
-/// so backpressure warnings can tell a stalled sink from a slow GPU encode.
-struct SendingGuard<'a>(&'a AtomicBool);
+/// Marks `packetizing_or_sending` true while the consumer is packetizing/FEC-encoding
+/// and streaming a frame over UDP or awaiting browser sink backpressure, resetting
+/// it on drop so backpressure warnings can distinguish post-encode packetize/send
+/// backpressure from slow GPU encoding.
+struct ConsumerBusyGuard<'a>(&'a AtomicBool);
 
-impl<'a> SendingGuard<'a> {
+impl<'a> ConsumerBusyGuard<'a> {
 	fn enter(flag: &'a AtomicBool) -> Self {
 		flag.store(true, Ordering::Relaxed);
 		Self(flag)
 	}
 }
 
-impl Drop for SendingGuard<'_> {
+impl Drop for ConsumerBusyGuard<'_> {
 	fn drop(&mut self) {
 		self.0.store(false, Ordering::Relaxed);
 	}
@@ -375,16 +377,42 @@ async fn send_to_browser(
 }
 
 /// Streams each block's data and parity shard slices directly over UDP GSO to
-/// the active client address while honoring `reset_epoch` and shutdown
+/// a frame-pinned client address while honoring `reset_epoch` and shutdown
 /// cancellation.
 struct UdpShardSink<'a, S = UdpGsoSocket> {
 	socket: &'a S,
 	client_rx: &'a mut watch::Receiver<ClientEndpoint>,
 	stop_session_manager: &'a ShutdownManager<SessionShutdownReason>,
+	/// Destination snapshotted once for the whole frame (including `None`) so
+	/// same-epoch PING address updates apply at the next frame instead of
+	/// splitting data and parity across ports or delivering parity alone.
+	addr: Option<std::net::SocketAddr>,
 	frame_epoch: u32,
 	last_send_warn: &'a mut Option<std::time::Instant>,
 	send_dur: std::time::Duration,
 	cancel_reason: Option<SinkCancelReason>,
+}
+
+impl<'a, S> UdpShardSink<'a, S> {
+	fn new(
+		socket: &'a S,
+		client_rx: &'a mut watch::Receiver<ClientEndpoint>,
+		stop_session_manager: &'a ShutdownManager<SessionShutdownReason>,
+		frame_epoch: u32,
+		last_send_warn: &'a mut Option<std::time::Instant>,
+	) -> Self {
+		let addr = client_rx.borrow_and_update().addr;
+		Self {
+			socket,
+			client_rx,
+			stop_session_manager,
+			addr,
+			frame_epoch,
+			last_send_warn,
+			send_dur: std::time::Duration::ZERO,
+			cancel_reason: None,
+		}
+	}
 }
 
 impl<S: ShardSliceSender> ShardSink for UdpShardSink<'_, S> {
@@ -400,7 +428,7 @@ impl<S: ShardSliceSender> ShardSink for UdpShardSink<'_, S> {
 			self.cancel_reason = Some(SinkCancelReason::Reset);
 			return Err(());
 		}
-		let Some(addr) = endpoint.addr else {
+		let Some(addr) = self.addr else {
 			return Ok(());
 		};
 
@@ -458,14 +486,14 @@ impl<S: ShardSliceSender> ShardSink for UdpShardSink<'_, S> {
 /// sink send finishes (or until a reset or shutdown cancels the frame), which
 /// is the signal the encoding thread's drop-to-catch-up gate reads.
 #[allow(clippy::too_many_arguments)]
-async fn run_packet_consumer(
+async fn run_packet_consumer<S: ShardSliceSender>(
 	mut ctx_rx: mpsc::Receiver<ConsumerMessage>,
-	socket: Arc<UdpGsoSocket>,
+	socket: Arc<S>,
 	mut client_rx: watch::Receiver<ClientEndpoint>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	stats_tx: StatsSender,
 	in_flight: Arc<AtomicUsize>,
-	sending_to_socket: Arc<AtomicBool>,
+	packetizing_or_sending: Arc<AtomicBool>,
 	idr_tx: broadcast::Sender<()>,
 	mut packetizer: Packetizer,
 	ctx: VideoStreamContext,
@@ -577,7 +605,7 @@ async fn run_packet_consumer(
 					frame_number,
 					captured_at: frame_context.created_at,
 				};
-				let _sending = SendingGuard::enter(&sending_to_socket);
+				let _busy = ConsumerBusyGuard::enter(&packetizing_or_sending);
 				let t_send_start = std::time::Instant::now();
 				match send_to_browser(
 					&browser,
@@ -603,16 +631,14 @@ async fn run_packet_consumer(
 				if reset_epoch < client_rx.borrow_and_update().reset_epoch {
 					continue;
 				}
-				let _sending = SendingGuard::enter(&sending_to_socket);
-				let mut udp_sink = UdpShardSink {
-					socket: socket.as_ref(),
-					client_rx: &mut client_rx,
-					stop_session_manager: &stop_session_manager,
-					frame_epoch: reset_epoch,
-					last_send_warn: &mut last_send_warn,
-					send_dur: std::time::Duration::ZERO,
-					cancel_reason: None,
-				};
+				let _busy = ConsumerBusyGuard::enter(&packetizing_or_sending);
+				let mut udp_sink = UdpShardSink::new(
+					socket.as_ref(),
+					&mut client_rx,
+					&stop_session_manager,
+					reset_epoch,
+					&mut last_send_warn,
+				);
 				if packetizer
 					.packetize_streaming(
 						&packet.data,
@@ -1008,20 +1034,20 @@ impl VideoPipelineInner {
 		// packetizes/sends — so packets go out as soon as the GPU finishes,
 		// independent of this loop's cadence.
 		//
-		// `in_flight` counts frames submitted but not yet taken by the network
-		// sender. The encoding thread reads it to decide when to drop new captures
-		// (see `MAX_FRAMES_IN_FLIGHT`); a frame's slot is released when the sender
-		// takes its batch, or when the consumer drops it. The channel
-		// is sized just above that gate so it never actually blocks the producer —
-		// admission is governed by the drop gate, not by the channel filling.
+		// `in_flight` counts frames submitted to the encoder and not yet finished
+		// sending. The encoding thread reads it to decide when to drop new captures
+		// (see `MAX_FRAMES_IN_FLIGHT`); a frame's slot is released when the consumer
+		// finishes its final UDP GSO or browser sink send, or cancels/drops it. The
+		// channel is sized just above that gate so it never actually blocks the
+		// producer — admission is governed by the drop gate, not by the channel filling.
 		let in_flight = Arc::new(AtomicUsize::new(0));
-		let sending_to_socket = Arc::new(AtomicBool::new(false));
+		let packetizing_or_sending = Arc::new(AtomicBool::new(false));
 		let (frame_ctx_tx, frame_ctx_rx) = mpsc::channel::<ConsumerMessage>(MAX_FRAMES_IN_FLIGHT + 2);
 		let consumer = {
 			let ctx = self.context.clone();
 			let config = self.config.clone();
 			let in_flight = in_flight.clone();
-			let sending_to_socket = sending_to_socket.clone();
+			let packetizing_or_sending = packetizing_or_sending.clone();
 			let stop_session_manager = stop_session_manager.clone();
 			// The packetize/send half is pure async work (await the encode future,
 			// packetize, send) with no blocking GPU calls, so it runs as a task on
@@ -1036,7 +1062,7 @@ impl VideoPipelineInner {
 				stop_session_manager,
 				stats_tx,
 				in_flight,
-				sending_to_socket,
+				packetizing_or_sending,
 				idr_tx.clone(),
 				packetizer,
 				ctx,
@@ -1199,8 +1225,8 @@ impl VideoPipelineInner {
 									hdr_metadata: last_hdr_state.metadata,
 									content: None,
 								};
-								// Count this frame in flight; released when the network sender takes
-								// it or the consumer drops it.
+								// Count this frame in flight; released when the consumer finishes
+								// sending it or cancels/drops it.
 								in_flight.fetch_add(1, Ordering::Relaxed);
 								submitted_count += 1;
 								pending_recovery = false;
@@ -1241,10 +1267,11 @@ impl VideoPipelineInner {
 				// gated — the client needs that keyframe.
 				if in_flight.load(Ordering::Relaxed) >= MAX_FRAMES_IN_FLIGHT {
 					if last_drop_warn.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
-						if sending_to_socket.load(Ordering::Relaxed) {
+						if packetizing_or_sending.load(Ordering::Relaxed) {
 							tracing::warn!(
-								"Video send backpressure: the network isn't keeping up; dropping \
-								 captured frames before encode to stay realtime."
+								"Video packetize/send backpressure: packetization, FEC, or network \
+								 send isn't keeping up; dropping captured frames before encode to \
+								 stay realtime."
 							);
 						} else {
 							tracing::warn!(
@@ -1416,8 +1443,8 @@ impl VideoPipelineInner {
 							hdr_metadata: last_hdr_state.metadata,
 							content: Some(content),
 						};
-						// Count this frame in flight; released when the network sender takes
-						// it or the consumer drops it.
+						// Count this frame in flight; released when the consumer finishes
+						// sending it or cancels/drops it.
 						in_flight.fetch_add(1, Ordering::Relaxed);
 						submitted_count += 1;
 						pending_recovery = false;
@@ -1557,15 +1584,7 @@ mod tests {
 		});
 		let stop = ShutdownManager::<SessionShutdownReason>::new();
 		let mut last_send_warn = None;
-		let mut sink = UdpShardSink {
-			socket: &socket,
-			client_rx: &mut client_rx,
-			stop_session_manager: &stop,
-			frame_epoch: 0,
-			last_send_warn: &mut last_send_warn,
-			send_dur: std::time::Duration::ZERO,
-			cancel_reason: None,
-		};
+		let mut sink = UdpShardSink::new(&socket, &mut client_rx, &stop, 0, &mut last_send_warn);
 
 		let result = sink.send_shards(&[0u8; 64], 64).await;
 		assert!(result.is_err());
@@ -1638,15 +1657,7 @@ mod tests {
 					gate,
 				};
 				let mut last_send_warn = None;
-				let mut sink = UdpShardSink {
-					socket: &sender,
-					client_rx: &mut client_rx,
-					stop_session_manager: &stop,
-					frame_epoch: 0,
-					last_send_warn: &mut last_send_warn,
-					send_dur: std::time::Duration::ZERO,
-					cancel_reason: None,
-				};
+				let mut sink = UdpShardSink::new(&sender, &mut client_rx, &stop, 0, &mut last_send_warn);
 				// Large enough for multiple data chunks (and parity shards) so
 				// the first `send_slice` suspends after chunk 0.
 				let payload = vec![0xAB; 2000];
@@ -1697,15 +1708,7 @@ mod tests {
 		let stop = ShutdownManager::<SessionShutdownReason>::new();
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
 		let mut last_send_warn = None;
-		let mut sink = UdpShardSink {
-			socket: &socket,
-			client_rx: &mut client_rx,
-			stop_session_manager: &stop,
-			frame_epoch: 0,
-			last_send_warn: &mut last_send_warn,
-			send_dur: std::time::Duration::ZERO,
-			cancel_reason: None,
-		};
+		let mut sink = UdpShardSink::new(&socket, &mut client_rx, &stop, 0, &mut last_send_warn);
 
 		let result = sink.send_shards(&[0u8; 64], 64).await;
 		assert!(result.is_err());
@@ -1713,88 +1716,473 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn in_flight_guard_held_until_final_streaming_send_completes() {
-		use super::{FrameType, InFlightGuard, Packetizer, ShardSink};
-		use std::sync::Arc;
-		use std::sync::atomic::{AtomicUsize, Ordering};
-		use tokio::sync::Notify;
+	async fn udp_shard_sink_pins_destination_port_across_data_and_parity_until_next_frame() {
+		use super::{ClientEndpoint, FrameType, Packetizer, ShardSliceSender, UdpShardSink};
+		use crate::session::manager::SessionShutdownReason;
+		use async_shutdown::ShutdownManager;
+		use std::net::SocketAddr;
+		use std::sync::Mutex;
+		use tokio::sync::watch;
 
-		struct GatedSink {
-			in_flight: Arc<AtomicUsize>,
-			send_calls: usize,
-			gate: Arc<Notify>,
-			entered_last: Arc<Notify>,
+		struct PortSwitchingSender {
+			client_tx: watch::Sender<ClientEndpoint>,
+			next_addr: SocketAddr,
+			recorded: Mutex<Vec<SocketAddr>>,
 		}
 
-		impl ShardSink for GatedSink {
-			async fn send_shards(&mut self, _bytes: &[u8], _shard_size: usize) -> Result<(), ()> {
-				self.send_calls += 1;
-				// InFlightGuard must still be held during every send_shards call.
-				assert_eq!(self.in_flight.load(Ordering::Relaxed), 1);
-				if self.send_calls == 2 {
-					self.entered_last.notify_one();
-					self.gate.notified().await;
-					assert_eq!(self.in_flight.load(Ordering::Relaxed), 1);
+		impl ShardSliceSender for PortSwitchingSender {
+			async fn send_slice(&self, _bytes: &[u8], _shard_size: usize, addr: SocketAddr) -> u32 {
+				let mut recorded = self.recorded.lock().unwrap();
+				recorded.push(addr);
+				// Simulate an ordinary same-epoch PING changing the client port
+				// between frame 1's data shards and parity shards.
+				if recorded.len() == 1 {
+					self.client_tx.send_replace(ClientEndpoint {
+						addr: Some(self.next_addr),
+						reset_epoch: 0,
+					});
 				}
-				Ok(())
+				0
 			}
 		}
 
-		let (_, keys_rx) = tokio::sync::watch::channel(crate::session::SessionKeyData {
+		let port_a: SocketAddr = "127.0.0.1:47998".parse().unwrap();
+		let port_b: SocketAddr = "127.0.0.1:47999".parse().unwrap();
+		let (client_tx, mut client_rx) = watch::channel(ClientEndpoint {
+			addr: Some(port_a),
+			reset_epoch: 0,
+		});
+		let stop = ShutdownManager::<SessionShutdownReason>::new();
+		let sender = PortSwitchingSender {
+			client_tx,
+			next_addr: port_b,
+			recorded: Mutex::new(Vec::new()),
+		};
+		let (_, keys_rx) = watch::channel(crate::session::SessionKeyData {
 			remote_input_key: vec![0x42; 16],
 			remote_input_key_id: 1,
 		});
 		let mut packetizer = Packetizer::new(false, keys_rx);
-		let in_flight = Arc::new(AtomicUsize::new(1));
-		let gate = Arc::new(Notify::new());
-		let entered_last = Arc::new(Notify::new());
+		let mut last_send_warn = None;
+		let payload = vec![0xAB; 4096];
+		let mut seq = 1u32;
 
-		let task = tokio::spawn({
-			let in_flight = in_flight.clone();
-			let gate = gate.clone();
-			let entered_last = entered_last.clone();
-			async move {
-				let guard = InFlightGuard(in_flight.clone());
-				let mut sink = GatedSink {
-					in_flight,
-					send_calls: 0,
-					gate,
-					entered_last,
-				};
-				let payload = vec![0xAB; 4096];
-				let mut seq = 1u32;
-				packetizer
-					.packetize_streaming(
-						&payload,
-						FrameType::Predicted,
-						1392,
-						2,
-						20,
-						1,
-						&mut seq,
-						0,
-						0,
-						&mut sink,
-					)
-					.await
-					.unwrap();
-				assert_eq!(sink.send_calls, 2); // data + parity
-				drop(guard);
+		// Frame 1: data and parity must both go to port_a even though a
+		// same-epoch PING updated the endpoint to port_b after the data slice.
+		let mut sink1 = UdpShardSink::new(&sender, &mut client_rx, &stop, 0, &mut last_send_warn);
+		packetizer
+			.packetize_streaming(
+				&payload,
+				FrameType::Predicted,
+				1392,
+				2,
+				20,
+				1,
+				&mut seq,
+				0,
+				0,
+				&mut sink1,
+			)
+			.await
+			.unwrap();
+		assert_eq!(*sender.recorded.lock().unwrap(), vec![port_a, port_a]);
+
+		// Frame 2: the same-epoch port change takes effect on the next frame.
+		let mut sink2 = UdpShardSink::new(&sender, &mut client_rx, &stop, 0, &mut last_send_warn);
+		packetizer
+			.packetize_streaming(
+				&payload,
+				FrameType::Predicted,
+				1392,
+				2,
+				20,
+				2,
+				&mut seq,
+				1500,
+				0,
+				&mut sink2,
+			)
+			.await
+			.unwrap();
+		assert_eq!(*sender.recorded.lock().unwrap(), vec![port_a, port_a, port_b, port_b]);
+	}
+
+	#[tokio::test]
+	async fn udp_shard_sink_pins_none_destination_until_next_frame_after_first_ping() {
+		use super::{ClientEndpoint, FrameType, Packetizer, ShardSink, ShardSliceSender, UdpShardSink};
+		use crate::session::manager::SessionShutdownReason;
+		use async_shutdown::ShutdownManager;
+		use std::net::SocketAddr;
+		use std::sync::Mutex;
+		use tokio::sync::watch;
+
+		struct RecordingSender {
+			recorded: Mutex<Vec<SocketAddr>>,
+		}
+
+		impl ShardSliceSender for RecordingSender {
+			async fn send_slice(&self, _bytes: &[u8], _shard_size: usize, addr: SocketAddr) -> u32 {
+				self.recorded.lock().unwrap().push(addr);
+				0
 			}
+		}
+
+		struct PingAfterFirstSlice<'a, S> {
+			inner: UdpShardSink<'a, S>,
+			client_tx: &'a watch::Sender<ClientEndpoint>,
+			first_addr: SocketAddr,
+			calls: usize,
+		}
+
+		impl<S: ShardSliceSender> ShardSink for PingAfterFirstSlice<'_, S> {
+			async fn send_shards(&mut self, bytes: &[u8], shard_size: usize) -> Result<(), ()> {
+				self.calls += 1;
+				let res = self.inner.send_shards(bytes, shard_size).await;
+				// Simulate the first PING arriving between data and parity shards
+				// on the same epoch while the frame started with `addr == None`.
+				if self.calls == 1 {
+					self.client_tx.send_replace(ClientEndpoint {
+						addr: Some(self.first_addr),
+						reset_epoch: 0,
+					});
+				}
+				res
+			}
+		}
+
+		let first_addr: SocketAddr = "127.0.0.1:47998".parse().unwrap();
+		let (client_tx, mut client_rx) = watch::channel(ClientEndpoint::default());
+		let stop = ShutdownManager::<SessionShutdownReason>::new();
+		let sender = RecordingSender {
+			recorded: Mutex::new(Vec::new()),
+		};
+		let (_, keys_rx) = watch::channel(crate::session::SessionKeyData {
+			remote_input_key: vec![0x42; 16],
+			remote_input_key_id: 1,
 		});
+		let mut packetizer = Packetizer::new(false, keys_rx);
+		let mut last_send_warn = None;
+		let payload = vec![0xAB; 4096];
+		let mut seq = 1u32;
 
-		tokio::time::timeout(std::time::Duration::from_secs(1), entered_last.notified())
+		// Frame 1 starts with `addr == None`; parity must not be delivered alone
+		// after the first PING arrives between data and parity.
+		let mut sink1 = PingAfterFirstSlice {
+			inner: UdpShardSink::new(&sender, &mut client_rx, &stop, 0, &mut last_send_warn),
+			client_tx: &client_tx,
+			first_addr,
+			calls: 0,
+		};
+		packetizer
+			.packetize_streaming(
+				&payload,
+				FrameType::Predicted,
+				1392,
+				2,
+				20,
+				1,
+				&mut seq,
+				0,
+				0,
+				&mut sink1,
+			)
 			.await
 			.unwrap();
-		// While blocked on the final parity send, the slot is still held.
-		assert_eq!(in_flight.load(Ordering::Relaxed), 1);
+		assert_eq!(sink1.calls, 2);
+		assert!(sender.recorded.lock().unwrap().is_empty());
 
-		gate.notify_one();
-		tokio::time::timeout(std::time::Duration::from_secs(1), task)
+		// Frame 2 snapshots the newly arrived address and delivers both data and parity.
+		let mut sink2 = UdpShardSink::new(&sender, &mut client_rx, &stop, 0, &mut last_send_warn);
+		packetizer
+			.packetize_streaming(
+				&payload,
+				FrameType::Predicted,
+				1392,
+				2,
+				20,
+				2,
+				&mut seq,
+				1500,
+				0,
+				&mut sink2,
+			)
 			.await
-			.unwrap()
 			.unwrap();
-		assert_eq!(in_flight.load(Ordering::Relaxed), 0);
+		assert_eq!(*sender.recorded.lock().unwrap(), vec![first_addr, first_addr]);
+	}
+
+	fn test_frame_message(payload: Vec<u8>) -> super::ConsumerMessage {
+		use super::encoder::{EncodedPacket, PendingPacket};
+		use super::{ConsumerMessage, FrameContext};
+
+		let now = std::time::Instant::now();
+		ConsumerMessage::Frame(
+			FrameContext {
+				created_at: now,
+				sequence: None,
+				channel_wait: std::time::Duration::ZERO,
+				import: std::time::Duration::ZERO,
+				convert: std::time::Duration::ZERO,
+				submit: std::time::Duration::ZERO,
+				submitted_at: now,
+				inject_hdr: false,
+				hdr_metadata: None,
+				content: None,
+			},
+			PendingPacket::Ready(Box::new(EncodedPacket {
+				data: payload,
+				key_frame: false,
+				recovery_frame: false,
+				gpu_time: None,
+				wall_latency: std::time::Duration::ZERO,
+			})),
+		)
+	}
+
+	#[tokio::test]
+	async fn consumer_holds_in_flight_slot_under_final_send_backpressure_until_completion_or_cancel() {
+		use super::{
+			ClientEndpoint, MAX_FRAMES_IN_FLIGHT, Packetizer, ShardSliceSender, StatsSender, VideoSink,
+			VideoStreamConfig, VideoStreamContext, run_packet_consumer,
+		};
+		use crate::session::manager::SessionShutdownReason;
+		use async_shutdown::ShutdownManager;
+		use std::net::SocketAddr;
+		use std::sync::Arc;
+		use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+		use tokio::sync::{Notify, broadcast, mpsc, watch};
+
+		struct StallOnSecondSliceSender {
+			calls: AtomicUsize,
+			entered_final: Notify,
+			release_final: Notify,
+		}
+
+		impl ShardSliceSender for StallOnSecondSliceSender {
+			async fn send_slice(&self, _bytes: &[u8], _shard_size: usize, _addr: SocketAddr) -> u32 {
+				let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+				if call == 2 {
+					self.entered_final.notify_one();
+					self.release_final.notified().await;
+				}
+				0
+			}
+		}
+
+		let make_consumer_args = || {
+			let addr: SocketAddr = "127.0.0.1:47998".parse().unwrap();
+			let (client_tx, client_rx) = watch::channel(ClientEndpoint {
+				addr: Some(addr),
+				reset_epoch: 0,
+			});
+			let stop = ShutdownManager::<SessionShutdownReason>::new();
+			let stats_tx = StatsSender::new(16);
+			let in_flight = Arc::new(AtomicUsize::new(0));
+			let busy = Arc::new(AtomicBool::new(false));
+			let (idr_tx, _idr_rx) = broadcast::channel(4);
+			let (_, keys_rx) = watch::channel(crate::session::SessionKeyData {
+				remote_input_key: vec![0x42; 16],
+				remote_input_key_id: 1,
+			});
+			let packetizer = Packetizer::new(false, keys_rx);
+			let ctx = VideoStreamContext {
+				fps: 60,
+				packet_size: 1392,
+				minimum_fec_packets: 2,
+				..Default::default()
+			};
+			let config = VideoStreamConfig {
+				fec_percentage: 20,
+				log_frame_spikes: false,
+				..Default::default()
+			};
+			let (_sink_tx, sink_rx) = watch::channel(VideoSink::GameStream);
+			let (ctx_tx, ctx_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT + 2);
+			(
+				client_tx, client_rx, stop, stats_tx, in_flight, busy, idr_tx, packetizer, ctx, config, sink_rx,
+				ctx_tx, ctx_rx,
+			)
+		};
+
+		// Case 1: stall the final parity send of frame 1 through the real consumer,
+		// fill up to MAX_FRAMES_IN_FLIGHT, and verify slots release after completion.
+		{
+			let (
+				_client_tx,
+				client_rx,
+				stop,
+				stats_tx,
+				in_flight,
+				busy,
+				idr_tx,
+				packetizer,
+				ctx,
+				config,
+				sink_rx,
+				ctx_tx,
+				ctx_rx,
+			) = make_consumer_args();
+			let sender = Arc::new(StallOnSecondSliceSender {
+				calls: AtomicUsize::new(0),
+				entered_final: Notify::new(),
+				release_final: Notify::new(),
+			});
+			let consumer = tokio::spawn(run_packet_consumer(
+				ctx_rx,
+				sender.clone(),
+				client_rx,
+				stop,
+				stats_tx,
+				in_flight.clone(),
+				busy.clone(),
+				idr_tx,
+				packetizer,
+				ctx,
+				config,
+				sink_rx,
+			));
+
+			in_flight.fetch_add(1, Ordering::SeqCst);
+			ctx_tx.send(test_frame_message(vec![0xAB; 4096])).await.unwrap();
+
+			tokio::time::timeout(std::time::Duration::from_secs(1), sender.entered_final.notified())
+				.await
+				.expect("consumer did not reach stalled final parity send");
+			assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+			assert!(busy.load(Ordering::SeqCst));
+
+			// Queue remaining frames up to the admission limit while frame 1 is stalled.
+			for _ in 1..MAX_FRAMES_IN_FLIGHT {
+				assert!(in_flight.load(Ordering::SeqCst) < MAX_FRAMES_IN_FLIGHT);
+				in_flight.fetch_add(1, Ordering::SeqCst);
+				ctx_tx.send(test_frame_message(vec![0xAB; 4096])).await.unwrap();
+			}
+			assert_eq!(in_flight.load(Ordering::SeqCst), MAX_FRAMES_IN_FLIGHT);
+
+			// Release the stall and close the channel so all frames drain and release slots.
+			sender.release_final.notify_one();
+			drop(ctx_tx);
+			tokio::time::timeout(std::time::Duration::from_secs(1), consumer)
+				.await
+				.expect("consumer did not finish after stall release")
+				.unwrap();
+			assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+			assert!(!busy.load(Ordering::SeqCst));
+			assert_eq!(sender.calls.load(Ordering::SeqCst), MAX_FRAMES_IN_FLIGHT * 2);
+		}
+
+		// Case 2: stall the final parity send and cancel via reset-epoch advance;
+		// all queued stale frames must be skipped and every slot released.
+		{
+			let (
+				client_tx,
+				client_rx,
+				stop,
+				stats_tx,
+				in_flight,
+				busy,
+				idr_tx,
+				packetizer,
+				ctx,
+				config,
+				sink_rx,
+				ctx_tx,
+				ctx_rx,
+			) = make_consumer_args();
+			let sender = Arc::new(StallOnSecondSliceSender {
+				calls: AtomicUsize::new(0),
+				entered_final: Notify::new(),
+				release_final: Notify::new(),
+			});
+			let consumer = tokio::spawn(run_packet_consumer(
+				ctx_rx,
+				sender.clone(),
+				client_rx,
+				stop,
+				stats_tx,
+				in_flight.clone(),
+				busy.clone(),
+				idr_tx,
+				packetizer,
+				ctx,
+				config,
+				sink_rx,
+			));
+
+			for _ in 0..MAX_FRAMES_IN_FLIGHT {
+				in_flight.fetch_add(1, Ordering::SeqCst);
+				ctx_tx.send(test_frame_message(vec![0xAB; 4096])).await.unwrap();
+			}
+			tokio::time::timeout(std::time::Duration::from_secs(1), sender.entered_final.notified())
+				.await
+				.expect("consumer did not reach stalled final parity send");
+			assert_eq!(in_flight.load(Ordering::SeqCst), MAX_FRAMES_IN_FLIGHT);
+
+			// Advance reset_epoch without releasing the stall gate.
+			client_tx.send_modify(|ep| ep.reset_epoch = 1);
+			drop(ctx_tx);
+			tokio::time::timeout(std::time::Duration::from_secs(1), consumer)
+				.await
+				.expect("consumer did not cancel stalled send on reset")
+				.unwrap();
+			assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+			assert!(!busy.load(Ordering::SeqCst));
+			assert_eq!(sender.calls.load(Ordering::SeqCst), 2);
+		}
+
+		// Case 3: stall the final parity send and cancel via session shutdown;
+		// the stalled frame's slot is released and the consumer exits promptly.
+		{
+			let (
+				_client_tx,
+				client_rx,
+				stop,
+				stats_tx,
+				in_flight,
+				busy,
+				idr_tx,
+				packetizer,
+				ctx,
+				config,
+				sink_rx,
+				ctx_tx,
+				ctx_rx,
+			) = make_consumer_args();
+			let sender = Arc::new(StallOnSecondSliceSender {
+				calls: AtomicUsize::new(0),
+				entered_final: Notify::new(),
+				release_final: Notify::new(),
+			});
+			let consumer = tokio::spawn(run_packet_consumer(
+				ctx_rx,
+				sender.clone(),
+				client_rx,
+				stop.clone(),
+				stats_tx,
+				in_flight.clone(),
+				busy.clone(),
+				idr_tx,
+				packetizer,
+				ctx,
+				config,
+				sink_rx,
+			));
+
+			in_flight.fetch_add(1, Ordering::SeqCst);
+			ctx_tx.send(test_frame_message(vec![0xAB; 4096])).await.unwrap();
+			tokio::time::timeout(std::time::Duration::from_secs(1), sender.entered_final.notified())
+				.await
+				.expect("consumer did not reach stalled final parity send");
+			assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+
+			stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
+			tokio::time::timeout(std::time::Duration::from_secs(1), consumer)
+				.await
+				.expect("consumer did not exit on shutdown while stalled")
+				.unwrap();
+			assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+			assert!(!busy.load(Ordering::SeqCst));
+		}
 	}
 
 	#[tokio::test]
