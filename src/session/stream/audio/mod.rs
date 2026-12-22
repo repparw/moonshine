@@ -438,7 +438,11 @@ impl AudioConfig {
 	}
 
 	/// Select the appropriate OpusStreamConfig based on channel count and quality,
-	/// honoring a client-supplied `surroundParams` layout when its channel count matches.
+	/// honoring a client-supplied `surroundParams` layout for surround configurations
+	/// when its channel count matches.
+	///
+	/// Stereo overrides are ignored because `moonlight-common-c` never parses stereo
+	/// `surround-params` from SDP and always configures stereo as 1 coupled stream `[0, 1]`.
 	pub fn from_channels_with_surround_params(
 		channels: AudioChannels,
 		channel_mask: u32,
@@ -447,6 +451,7 @@ impl AudioConfig {
 	) -> Self {
 		let mut config = Self::from_channels(channels, channel_mask, high_quality);
 		if let Some(sp) = surround_params
+			&& channels != AudioChannels::Stereo
 			&& sp.channels == channels
 		{
 			config.stream_config.streams = sp.streams;
@@ -817,5 +822,249 @@ mod tests {
 		let sp = SurroundParams::parse("642014523").unwrap();
 		let stereo = AudioConfig::from_channels_with_surround_params(AudioChannels::Stereo, 0x3, true, Some(sp));
 		assert_eq!(stereo.stream_config, OPUS_HIGH_STEREO);
+	}
+
+	#[test]
+	fn stereo_override_22001_is_ignored_in_audio_config() {
+		let sp = SurroundParams::parse("22001").expect("22001 should parse as valid stereo surroundParams");
+		assert_eq!(sp.channels, AudioChannels::Stereo);
+		assert_eq!(sp.streams, 2);
+		assert_eq!(sp.coupled_streams, 0);
+
+		let normal = AudioConfig::from_channels_with_surround_params(AudioChannels::Stereo, 0x3, false, Some(sp));
+		assert_eq!(normal.stream_config, OPUS_STEREO);
+		assert_eq!(normal.stream_config.streams, 1);
+		assert_eq!(normal.stream_config.coupled_streams, 1);
+		assert_eq!(&normal.stream_config.mapping[..2], &[0, 1]);
+
+		let high = AudioConfig::from_channels_with_surround_params(AudioChannels::Stereo, 0x3, true, Some(sp));
+		assert_eq!(high.stream_config, OPUS_HIGH_STEREO);
+		assert_eq!(high.stream_config.streams, 1);
+		assert_eq!(high.stream_config.coupled_streams, 1);
+		assert_eq!(&high.stream_config.mapping[..2], &[0, 1]);
+	}
+
+	#[tokio::test]
+	async fn surround51_642014523_six_tone_encode_decode_and_resume() {
+		use aes::cipher::{Array, BlockModeDecrypt, KeyIvInit};
+		use inout::block_padding::Pkcs7;
+
+		use crate::rtsp::format_sdp_description;
+		use crate::session::SessionKeyData;
+		use crate::session::stream::audio::pulse_server::AudioFrame;
+
+		const CHANNELS: usize = 6;
+		const PACKET_DURATION_MS: u32 = 5;
+		const SAMPLES_PER_FRAME: usize = (SINK_SAMPLE_RATE as usize * PACKET_DURATION_MS as usize) / 1000;
+		const WARMUP_FRAMES: usize = 20;
+		const MEASURE_FRAMES: usize = 40; // 40 * 240 = 9600 samples = 0.2 s (integer cycles for all 6 tones)
+		const PHASE_FRAMES: usize = WARMUP_FRAMES + MEASURE_FRAMES;
+		// FL, FR, FC, LFE, RL, RR
+		const TONE_FREQS_HZ: [f64; CHANNELS] = [200.0, 400.0, 600.0, 100.0, 800.0, 1000.0];
+		const TONE_AMPLITUDE: f32 = 0.4;
+
+		fn decoder_from_sdp(sdp: &str) -> opus::MSDecoder {
+			let hq_51 = sdp
+				.lines()
+				.filter_map(|line| line.strip_prefix("a=fmtp:97 surround-params="))
+				.filter(|val| val.starts_with('6'))
+				.nth(1)
+				.expect("SDP should contain high-quality 5.1 surround-params");
+			assert_eq!(hq_51, "642014523");
+
+			let bytes = hq_51.as_bytes();
+			let channels = (bytes[0] - b'0') as usize;
+			let streams = bytes[1] - b'0';
+			let coupled_streams = bytes[2] - b'0';
+			let mapping: Vec<u8> = bytes[3..3 + channels].iter().map(|b| b - b'0').collect();
+			assert_eq!(channels, CHANNELS);
+			assert_eq!(streams, 4);
+			assert_eq!(coupled_streams, 2);
+			assert_eq!(mapping, vec![0, 1, 4, 5, 2, 3]);
+
+			opus::MSDecoder::new(SINK_SAMPLE_RATE, streams, coupled_streams, &mapping)
+				.expect("MSDecoder should accept SDP 642014523 layout")
+		}
+
+		fn decrypt_audio_rtp(packet: &[u8], keys: &SessionKeyData) -> Vec<u8> {
+			assert!(packet.len() > RTP_HEADER_SIZE);
+			assert_eq!(packet[1] & 0x7f, OPUS_PAYLOAD_TYPE);
+			let seq = u16::from_be_bytes([packet[2], packet[3]]);
+			let iv_val = (keys.remote_input_key_id as u32).wrapping_add(seq as u32);
+			let mut iv_bytes = [0u8; 16];
+			iv_bytes[..4].copy_from_slice(&iv_val.to_be_bytes());
+
+			let key: &Array<u8, _> = keys.remote_input_key.as_slice().try_into().unwrap();
+			let iv: &Array<u8, _> = iv_bytes.as_slice().try_into().unwrap();
+			let cipher = cbc::Decryptor::<aes::Aes128>::new(key, iv);
+			let mut buf = packet[RTP_HEADER_SIZE..].to_vec();
+			let pt = cipher
+				.decrypt_padded::<Pkcs7>(&mut buf)
+				.expect("AES-128-CBC audio payload decryption should succeed");
+			pt.to_vec()
+		}
+
+		fn dft_magnitude(samples: &[f32], freq_hz: f64) -> f64 {
+			let n = samples.len() as f64;
+			let mut re = 0.0f64;
+			let mut im = 0.0f64;
+			let step = 2.0 * std::f64::consts::PI * freq_hz / SINK_SAMPLE_RATE as f64;
+			for (i, &s) in samples.iter().enumerate() {
+				let angle = step * i as f64;
+				re += (s as f64) * angle.cos();
+				im -= (s as f64) * angle.sin();
+			}
+			2.0 * (re * re + im * im).sqrt() / n
+		}
+
+		fn assert_six_tone_isolation(decoded_by_channel: &[Vec<f32>; CHANNELS], phase_label: &str) {
+			for (ch, samples) in decoded_by_channel.iter().enumerate() {
+				assert_eq!(samples.len(), MEASURE_FRAMES * SAMPLES_PER_FRAME);
+				let target_mag = dft_magnitude(samples, TONE_FREQS_HZ[ch]);
+				assert!(
+					target_mag > 0.15,
+					"{phase_label}: channel {ch} ({} Hz) target magnitude too weak: {target_mag:.4}",
+					TONE_FREQS_HZ[ch]
+				);
+				for (other_ch, &other_freq) in TONE_FREQS_HZ.iter().enumerate() {
+					if other_ch == ch {
+						continue;
+					}
+					let leakage = dft_magnitude(samples, other_freq);
+					assert!(
+						target_mag > leakage * 10.0,
+						"{phase_label}: channel {ch} ({} Hz, mag={target_mag:.4}) leaked {} Hz (mag={leakage:.4})",
+						TONE_FREQS_HZ[ch],
+						other_freq
+					);
+				}
+			}
+		}
+
+		let sp = SurroundParams::parse("642014523").unwrap();
+		let audio_config =
+			AudioConfig::from_channels_with_surround_params(AudioChannels::Surround51, 0x3f, true, Some(sp));
+		assert_eq!(audio_config.stream_config.streams, 4);
+		assert_eq!(audio_config.stream_config.coupled_streams, 2);
+		assert_eq!(&audio_config.stream_config.mapping[..CHANNELS], &[0, 1, 4, 5, 2, 3]);
+
+		let initial_keys = SessionKeyData {
+			remote_input_key: vec![0x11; 16],
+			remote_input_key_id: 0x0102_0304,
+		};
+		let (keys_tx, keys_rx) = watch::channel(initial_keys.clone());
+		let (frame_tx, frame_rx) = crossbeam_channel::bounded(8);
+		let (frame_recycle_tx, frame_recycle_rx) = crossbeam_channel::bounded(8);
+		let (packet_tx, mut packet_rx) = mpsc::channel(32);
+		let stop = ShutdownManager::new();
+		let start = StartSignal::new();
+
+		AudioEncoder::spawn(
+			SINK_SAMPLE_RATE,
+			PACKET_DURATION_MS,
+			&audio_config.stream_config,
+			frame_rx,
+			frame_recycle_tx,
+			keys_rx,
+			true,
+			Arc::new(AtomicBool::new(false)),
+			packet_tx,
+			stop.clone(),
+			start.waiter(),
+		)
+		.expect("AudioEncoder::spawn should succeed for 642014523");
+		start.trigger();
+
+		let mut sample_cursor = 0usize;
+
+		let run_phase = async |decoder: &mut opus::MSDecoder,
+		                       keys: &SessionKeyData,
+		                       sample_cursor: &mut usize,
+		                       packet_rx: &mut mpsc::Receiver<Vec<u8>>,
+		                       phase_label: &str| {
+			let mut decoded_by_channel: [Vec<f32>; CHANNELS] = std::array::from_fn(|_| Vec::new());
+			let mut decode_buf = vec![0.0f32; SAMPLES_PER_FRAME * CHANNELS];
+
+			for frame_idx in 0..PHASE_FRAMES {
+				// Drain recycled frames so the recycle channel never fills.
+				while frame_recycle_rx.try_recv().is_ok() {}
+
+				let mut pcm = vec![0.0f32; SAMPLES_PER_FRAME * CHANNELS];
+				for i in 0..SAMPLES_PER_FRAME {
+					let t = (*sample_cursor + i) as f64 / SINK_SAMPLE_RATE as f64;
+					for (ch, &freq) in TONE_FREQS_HZ.iter().enumerate() {
+						pcm[i * CHANNELS + ch] = TONE_AMPLITUDE * (2.0 * std::f64::consts::PI * freq * t).sin() as f32;
+					}
+				}
+				*sample_cursor += SAMPLES_PER_FRAME;
+
+				frame_tx
+					.send(AudioFrame {
+						buf: pcm,
+						capture_ts_ms: 0,
+					})
+					.expect("encoder should accept audio frame");
+
+				// Receive packets until we get the next Opus RTP data packet (skipping FEC parity packets).
+				let rtp_packet = loop {
+					let pkt = tokio::time::timeout(std::time::Duration::from_secs(2), packet_rx.recv())
+						.await
+						.expect("timed out waiting for audio packet")
+						.expect("audio packet channel closed unexpectedly");
+					if pkt.len() > RTP_HEADER_SIZE && (pkt[1] & 0x7f) == OPUS_PAYLOAD_TYPE {
+						break pkt;
+					}
+				};
+
+				let opus_payload = decrypt_audio_rtp(&rtp_packet, keys);
+				let decoded_samples = decoder
+					.decode_float(&opus_payload, &mut decode_buf, false)
+					.expect("MSDecoder::decode_float should succeed");
+				assert_eq!(decoded_samples, SAMPLES_PER_FRAME);
+
+				if frame_idx >= WARMUP_FRAMES {
+					for i in 0..decoded_samples {
+						for ch in 0..CHANNELS {
+							decoded_by_channel[ch].push(decode_buf[i * CHANNELS + ch]);
+						}
+					}
+				}
+			}
+
+			assert_six_tone_isolation(&decoded_by_channel, phase_label);
+		};
+
+		// Phase 1: initial session with launch SDP and initial keys.
+		let initial_sdp = format_sdp_description(3, 5, Some(sp));
+		let mut initial_decoder = decoder_from_sdp(&initial_sdp);
+		run_phase(
+			&mut initial_decoder,
+			&initial_keys,
+			&mut sample_cursor,
+			&mut packet_rx,
+			"initial",
+		)
+		.await;
+
+		// Phase 2: resume with rotated SessionKeyData and a fresh MSDecoder initialized from resumed DESCRIBE SDP.
+		let resumed_keys = SessionKeyData {
+			remote_input_key: vec![0x22; 16],
+			remote_input_key_id: 0x0506_0708,
+		};
+		keys_tx.send_replace(resumed_keys.clone());
+
+		let resumed_sdp = format_sdp_description(3, 5, Some(sp));
+		let mut resumed_decoder = decoder_from_sdp(&resumed_sdp);
+		run_phase(
+			&mut resumed_decoder,
+			&resumed_keys,
+			&mut sample_cursor,
+			&mut packet_rx,
+			"resumed",
+		)
+		.await;
+
+		let _ = stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
+		drop(frame_tx);
 	}
 }

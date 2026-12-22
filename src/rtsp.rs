@@ -625,7 +625,7 @@ impl RtspServer {
 	}
 }
 
-fn format_sdp_description(
+pub(crate) fn format_sdp_description(
 	capabilities: u8,
 	encryption_flags_supported: u8,
 	surround_params: Option<SurroundParams>,
@@ -648,7 +648,9 @@ fn format_sdp_description(
 	// parseOpusConfigFromParamString() which reads one digit character at a time.
 	for (i, config) in ALL_AUDIO_CONFIGS.iter().enumerate() {
 		let (streams, coupled_streams, mut mapping) = match surround_params {
-			Some(sp) if sp.channels == config.channels => (sp.streams, sp.coupled_streams, sp.mapping),
+			Some(sp) if config.channels != AudioChannels::Stereo && sp.channels == config.channels => {
+				(sp.streams, sp.coupled_streams, sp.mapping)
+			},
 			_ => (config.streams, config.coupled_streams, config.mapping),
 		};
 
@@ -804,5 +806,25 @@ mod tests {
 		assert_eq!(hq_streams, 4);
 		assert_eq!(hq_coupled, 2);
 		assert_eq!(hq_mapping, vec![0, 1, 4, 5, 2, 3]);
+	}
+
+	#[test]
+	fn describe_ignores_stereo_surround_params_override() {
+		let sp = SurroundParams::parse("22001").expect("22001 should parse as valid stereo surroundParams");
+		let sdp = format_sdp_description(3, 5, Some(sp));
+		let stereo: Vec<&str> = sdp
+			.lines()
+			.filter_map(|line| line.strip_prefix("a=fmtp:97 surround-params="))
+			.filter(|val| val.starts_with('2'))
+			.collect();
+		assert_eq!(stereo, vec!["21101", "21101"]);
+
+		// 5.1 defaults remain untouched when a stereo surroundParams is provided.
+		let surround_51: Vec<&str> = sdp
+			.lines()
+			.filter_map(|line| line.strip_prefix("a=fmtp:97 surround-params="))
+			.filter(|val| val.starts_with('6'))
+			.collect();
+		assert_eq!(surround_51, vec!["642014235", "660012345"]);
 	}
 }
