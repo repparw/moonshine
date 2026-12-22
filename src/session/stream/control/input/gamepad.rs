@@ -81,7 +81,7 @@ pub struct GamepadConfig {
 	pub motion_profile: MotionProfile,
 }
 
-#[derive(Debug, FromRepr)]
+#[derive(Clone, Copy, Debug, FromRepr)]
 #[repr(u8)]
 pub(crate) enum GamepadKind {
 	Unknown = 0x00,
@@ -123,7 +123,7 @@ enum GamepadCapability {
 	DualTouchpad = 0x100,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct GamepadInfo {
 	pub index: u8,
 	kind: GamepadKind,
@@ -241,7 +241,7 @@ impl GamepadTouch {
 	}
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct GamepadUpdate {
 	pub index: u16,
 	pub active_gamepad_mask: u16,
@@ -299,6 +299,21 @@ impl GamepadUpdate {
 
 	pub fn button_flags(&self) -> u32 {
 		self.button_flags
+	}
+
+	pub fn left_trigger(&self) -> u8 {
+		self.left_trigger
+	}
+
+	pub fn right_trigger(&self) -> u8 {
+		self.right_trigger
+	}
+
+	pub(crate) fn apply_to_pad_state(&self, state: &mut virtual_pad::PadState) {
+		state.left_stick = self.left_stick;
+		state.right_stick = self.right_stick;
+		state.left_trigger = self.left_trigger;
+		state.right_trigger = self.right_trigger;
 	}
 }
 
@@ -480,7 +495,9 @@ impl Gamepad {
 				if matches!(feedback, Feedback::TriggerRumble { .. }) && !trigger_rumble {
 					return;
 				}
-				let _ = feedback_tx.blocking_send(feedback_command(id, feedback));
+				if let Err(err) = feedback_tx.try_send(feedback_command(id, feedback)) {
+					tracing::debug!("Dropping gamepad feedback command: {err}");
+				}
 			}
 		};
 		let pad = VirtualPad::new(kind, &name, &phys, mac, on_feedback)
@@ -496,13 +513,13 @@ impl Gamepad {
 		if kind.has_motion() {
 			// Ask the client for gyroscope and accelerometer events.
 			for motion_type in [MotionType::Acceleration, MotionType::Gyroscope] {
-				let _ = feedback_tx
-					.send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
-						id,
-						report_rate: 100,
-						motion_type: motion_type as u8,
-					}))
-					.await;
+				if let Err(err) = feedback_tx.try_send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
+					id,
+					report_rate: 100,
+					motion_type: motion_type as u8,
+				})) {
+					tracing::debug!("Dropping gamepad motion enable command: {err}");
+				}
 			}
 		}
 
@@ -532,12 +549,7 @@ impl Gamepad {
 
 	/// Apply a gamepad update (sticks, triggers) to the device.
 	pub fn apply_update(&self, update: &GamepadUpdate) {
-		self.pad.update(|state| {
-			state.left_stick = update.left_stick;
-			state.right_stick = update.right_stick;
-			state.left_trigger = update.left_trigger;
-			state.right_trigger = update.right_trigger;
-		});
+		self.pad.update(|state| update.apply_to_pad_state(state));
 	}
 
 	pub fn touch(&mut self, touch: &GamepadTouch) {

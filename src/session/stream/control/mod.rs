@@ -489,6 +489,49 @@ fn send_hdr_state(
 	tracing::debug!("Sent HDR mode ({label}) to client: enabled={}", state.enabled);
 }
 
+const FEEDBACK_CHANNEL_CAPACITY: usize = 64;
+
+/// Send a single feedback command to the connected peer and advance `sequence_number`.
+fn send_feedback_command(
+	host: &mut Host,
+	peer_id: tokio_enet::PeerId,
+	key: &[u8],
+	sequence_number: &mut u32,
+	command: FeedbackCommand,
+) {
+	tracing::debug!("Sending control feedback command: {command:?}");
+	let payload = command.as_packet();
+	send_to_peer(host, peer_id, key, *sequence_number, &payload, "feedback");
+	*sequence_number += 1;
+}
+
+/// Drain an optional already-received feedback command plus all pending commands from `feedback_rx`.
+/// Returns the number of commands sent to the connected peer.
+fn drain_feedback_rx(
+	host: &mut Host,
+	connected_peer: Option<tokio_enet::PeerId>,
+	key: &[u8],
+	sequence_number: &mut u32,
+	feedback_rx: &mut mpsc::Receiver<FeedbackCommand>,
+	first_command: Option<FeedbackCommand>,
+) -> usize {
+	let mut sent = 0usize;
+	let mut dispatch = |command: FeedbackCommand| {
+		if let Some(peer_id) = connected_peer {
+			send_feedback_command(host, peer_id, key, sequence_number, command);
+			sent += 1;
+		}
+	};
+
+	if let Some(command) = first_command {
+		dispatch(command);
+	}
+	while let Ok(command) = feedback_rx.try_recv() {
+		dispatch(command);
+	}
+	sent
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_control_loop(
 	stream_timeout: u64,
@@ -510,12 +553,13 @@ async fn run_control_loop(
 	let timeout = Duration::from_secs(stream_timeout);
 
 	// Create a channel over which we can receive feedback messages to send to the connected client.
-	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(10);
+	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(FEEDBACK_CHANNEL_CAPACITY);
 
 	// Sequence number of feedback messages.
 	let mut sequence_number = 0u32;
 	let mut send_hdr_mode = false;
 	let mut audio_triggered = false;
+	let mut hdr_channel_open = true;
 	// Track which peer slot the client is connected to.
 	let mut connected_peer: Option<tokio_enet::PeerId> = None;
 
@@ -541,108 +585,137 @@ async fn run_control_loop(
 				"termination",
 			);
 			sequence_number += 1;
+			let _ = host.flush().await;
 		}
 
-		// Check for feedback messages.
-		if let Ok(command) = feedback_rx.try_recv()
-			&& let Some(peer_id) = connected_peer
-		{
-			tracing::debug!("Sending control feedback command: {command:?}");
-			let payload = command.as_packet();
-			let key = context.keys_rx.borrow().remote_input_key.clone();
-			send_to_peer(&mut host, peer_id, &key, sequence_number, &payload, "feedback");
-			sequence_number += 1;
-		}
-
-		match host
-			.service(Duration::from_millis(10))
-			.await
-			.map_err(|e| tracing::error!("Failure in enet host: {e}"))
-		{
-			Ok(Some(Event::Connect { peer_id, .. })) => {
-				connected_peer = Some(peer_id);
+		tokio::select! {
+			_ = stop_session_manager.wait_shutdown_triggered() => {
+				break;
 			},
-			Ok(Some(Event::Disconnect { peer_id, .. })) => {
-				if connected_peer == Some(peer_id) {
-					connected_peer = None;
+			Some(command) = feedback_rx.recv() => {
+				let key = context.keys_rx.borrow().remote_input_key.clone();
+				let sent = drain_feedback_rx(
+					&mut host,
+					connected_peer,
+					&key,
+					&mut sequence_number,
+					&mut feedback_rx,
+					Some(command),
+				);
+				if sent > 0 {
+					let _ = host.flush().await;
 				}
 			},
-			Ok(Some(Event::Receive { ref packet, .. })) => {
-				let mut control_message = match ControlMessage::from_bytes(packet.data()) {
-					Ok(control_message) => control_message,
-					Err(()) => break,
-				};
-				tracing::trace!("Received control message: {control_message:?}");
-
-				// First check for encrypted control messages and decrypt them.
-				let decrypted;
-				if let ControlMessage::Encrypted(message) = control_message {
-					let mut initialization_vector = [0u8; 12];
-					initialization_vector[0..4].copy_from_slice(&message.sequence_number.to_le_bytes());
-					initialization_vector[10] = b'C';
-					initialization_vector[11] = b'C';
-
-					let keys = &*context.keys_rx.borrow();
-					let decrypted_result = decrypt(
-						&message.payload,
-						&keys.remote_input_key,
-						&initialization_vector,
-						&message.tag,
-					);
-
-					decrypted = match decrypted_result {
-						Ok(decrypted) => decrypted,
-						Err(e) => {
-							tracing::warn!("Failed to decrypt control message: {:?}", e);
-							continue;
-						},
-					};
-
-					control_message = match ControlMessage::from_bytes(&decrypted) {
-						Ok(decrypted_message) => decrypted_message,
-						Err(()) => continue,
-					};
-
-					tracing::trace!("Decrypted control message: {control_message:?}");
-				}
-
-				match control_message {
-					ControlMessage::Encrypted(_) => {
-						unreachable!("Encrypted control messages should be decrypted already.")
-					},
-					ControlMessage::RequestIdrFrame => {
-						video_handle.request_idr_frame();
-					},
-					ControlMessage::InvalidateReferenceFrames { first, last } => {
-						video_handle.invalidate_reference_frames(first, last);
-					},
-					ControlMessage::StartB => {
-						video_handle.trigger();
-						if !audio_triggered {
-							audio_trigger.trigger();
-							audio_triggered = true;
+			hdr_changed = hdr_metadata_rx.changed(), if context.hdr && connected_peer.is_some() && hdr_channel_open => {
+				match hdr_changed {
+					Ok(()) => {
+						if let Some(peer_id) = connected_peer {
+							let state = hdr_metadata_rx.borrow_and_update().clone();
+							let key = context.keys_rx.borrow().remote_input_key.clone();
+							send_hdr_state(
+								&mut host,
+								peer_id,
+								&state,
+								&key,
+								&mut sequence_number,
+								"metadata update",
+							);
+							let _ = host.flush().await;
 						}
-						send_hdr_mode = context.hdr;
 					},
-					ControlMessage::Ping => {
-						keepalive.touch();
+					Err(_) => {
+						hdr_channel_open = false;
 					},
-					ControlMessage::InputData(event) => {
-						let _ = input_handler.handle_raw_input(event, feedback_tx.clone()).await;
-					},
-					ControlMessage::HdrMode => {
-						tracing::info!("Received HdrMode toggle from client");
-					},
-					skipped_message => {
-						tracing::trace!("Skipped control message: {skipped_message:?}");
-					},
-				};
+				}
 			},
-			Ok(None) => (),
-			Err(_) => break,
+			service_result = host.service(Duration::from_millis(10)) => {
+				match service_result.map_err(|e| tracing::error!("Failure in enet host: {e}")) {
+					Ok(Some(Event::Connect { peer_id, .. })) => {
+						connected_peer = Some(peer_id);
+					},
+					Ok(Some(Event::Disconnect { peer_id, .. })) => {
+						if connected_peer == Some(peer_id) {
+							connected_peer = None;
+						}
+					},
+					Ok(Some(Event::Receive { ref packet, .. })) => {
+						let mut control_message = match ControlMessage::from_bytes(packet.data()) {
+							Ok(control_message) => control_message,
+							Err(()) => break,
+						};
+						tracing::trace!("Received control message: {control_message:?}");
+
+						// First check for encrypted control messages and decrypt them.
+						let decrypted;
+						if let ControlMessage::Encrypted(message) = control_message {
+							let mut initialization_vector = [0u8; 12];
+							initialization_vector[0..4].copy_from_slice(&message.sequence_number.to_le_bytes());
+							initialization_vector[10] = b'C';
+							initialization_vector[11] = b'C';
+
+							let keys = &*context.keys_rx.borrow();
+							let decrypted_result = decrypt(
+								&message.payload,
+								&keys.remote_input_key,
+								&initialization_vector,
+								&message.tag,
+							);
+
+							decrypted = match decrypted_result {
+								Ok(decrypted) => decrypted,
+								Err(e) => {
+									tracing::warn!("Failed to decrypt control message: {:?}", e);
+									continue;
+								},
+							};
+
+							control_message = match ControlMessage::from_bytes(&decrypted) {
+								Ok(decrypted_message) => decrypted_message,
+								Err(()) => continue,
+							};
+
+							tracing::trace!("Decrypted control message: {control_message:?}");
+						}
+
+						match control_message {
+							ControlMessage::Encrypted(_) => {
+								unreachable!("Encrypted control messages should be decrypted already.")
+							},
+							ControlMessage::RequestIdrFrame => {
+								video_handle.request_idr_frame();
+							},
+							ControlMessage::InvalidateReferenceFrames { first, last } => {
+								video_handle.invalidate_reference_frames(first, last);
+							},
+							ControlMessage::StartB => {
+								video_handle.trigger();
+								if !audio_triggered {
+									audio_trigger.trigger();
+									audio_triggered = true;
+								}
+								send_hdr_mode = context.hdr;
+							},
+							ControlMessage::Ping => {
+								keepalive.touch();
+							},
+							ControlMessage::InputData(event) => {
+								let _ = input_handler.handle_raw_input(event, feedback_tx.clone());
+							},
+							ControlMessage::HdrMode => {
+								tracing::info!("Received HdrMode toggle from client");
+							},
+							skipped_message => {
+								tracing::trace!("Skipped control message: {skipped_message:?}");
+							},
+						};
+					},
+					Ok(None) => (),
+					Err(_) => break,
+				}
+			},
 		}
 
-		// Send HDR mode notification after the host.service() match to avoid double mutable borrow.
+		// Send HDR mode notification after the select! to avoid double mutable borrow.
 		if send_hdr_mode {
 			send_hdr_mode = false;
 			if let Some(peer_id) = connected_peer {
@@ -650,24 +723,8 @@ async fn run_control_loop(
 				let key = context.keys_rx.borrow().remote_input_key.clone();
 				tracing::info!("Informing client: HDR session");
 				send_hdr_state(&mut host, peer_id, &state, &key, &mut sequence_number, "initial");
+				let _ = host.flush().await;
 			}
-		}
-
-		// Check for HDR metadata updates from the video pipeline.
-		if context.hdr
-			&& hdr_metadata_rx.has_changed().unwrap_or(false)
-			&& let Some(peer_id) = connected_peer
-		{
-			let state = hdr_metadata_rx.borrow_and_update().clone();
-			let key = context.keys_rx.borrow().remote_input_key.clone();
-			send_hdr_state(
-				&mut host,
-				peer_id,
-				&state,
-				&key,
-				&mut sequence_number,
-				"metadata update",
-			);
 		}
 	}
 
@@ -695,4 +752,167 @@ async fn run_control_loop(
 	// returns. Without this, the next session's control stream may
 	// fail to bind to the same port.
 	drop(host);
+}
+
+#[cfg(test)]
+mod tests {
+	use std::net::Ipv4Addr;
+
+	use super::*;
+	use crate::session::stream::control::feedback::RumbleCommand;
+
+	async fn connect_loopback_hosts() -> (Host, Host, tokio_enet::PeerId) {
+		let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+		let mut server = Host::new(HostConfig {
+			address: Some(server_addr),
+			peer_count: 1,
+			channel_limit: 1,
+			..Default::default()
+		})
+		.expect("server ENet host");
+		let bound_addr = server.local_addr().expect("server local addr");
+
+		let mut client = Host::new(HostConfig {
+			address: None,
+			peer_count: 1,
+			channel_limit: 1,
+			..Default::default()
+		})
+		.expect("client ENet host");
+		client.connect(bound_addr, 1, 0).expect("client connect");
+
+		let mut server_peer = None;
+		let mut client_connected = false;
+		let deadline = Instant::now() + Duration::from_secs(2);
+		while (server_peer.is_none() || !client_connected) && Instant::now() < deadline {
+			if let Ok(Some(Event::Connect { peer_id, .. })) = server.service(Duration::from_millis(5)).await {
+				server_peer = Some(peer_id);
+			}
+			if let Ok(Some(Event::Connect { .. })) = client.service(Duration::from_millis(5)).await {
+				client_connected = true;
+			}
+		}
+
+		(server, client, server_peer.expect("server peer connected"))
+	}
+
+	#[tokio::test]
+	async fn feedback_single_wakeup_does_not_wait_for_10ms_host_service() {
+		let (mut server, _client, peer_id) = connect_loopback_hosts().await;
+		let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(FEEDBACK_CHANNEL_CAPACITY);
+		let key = [0x42u8; 16];
+		let mut sequence_number = 0u32;
+
+		let sender = tokio::spawn(async move {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+			let sent_at = Instant::now();
+			feedback_tx
+				.try_send(FeedbackCommand::Rumble(RumbleCommand {
+					id: 0,
+					low_frequency: 0x1234,
+					high_frequency: 0x5678,
+				}))
+				.unwrap();
+			sent_at
+		});
+
+		let wakeup_at = tokio::select! {
+			Some(command) = feedback_rx.recv() => {
+				let now = Instant::now();
+				let sent = drain_feedback_rx(
+					&mut server,
+					Some(peer_id),
+					&key,
+					&mut sequence_number,
+					&mut feedback_rx,
+					Some(command),
+				);
+				assert_eq!(sent, 1);
+				let _ = server.flush().await;
+				now
+			},
+			_ = server.service(Duration::from_millis(10)) => {
+				panic!("select! should wake on feedback_rx.recv() before 10ms host.service timeout");
+			},
+		};
+
+		let sent_at = sender.await.unwrap();
+		let wakeup_latency = wakeup_at.saturating_duration_since(sent_at);
+		eprintln!(
+			"[measurement] feedback single select! wakeup latency: {:?}",
+			wakeup_latency
+		);
+		assert_eq!(sequence_number, 1);
+		assert!(
+			wakeup_latency < Duration::from_millis(5),
+			"feedback wakeup should not wait for 10ms host.service poll: {wakeup_latency:?}"
+		);
+	}
+
+	#[tokio::test]
+	async fn feedback_burst_drains_in_single_pass_without_10ms_per_item_delay() {
+		let (mut server, _client, peer_id) = connect_loopback_hosts().await;
+		let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(FEEDBACK_CHANNEL_CAPACITY);
+		let key = [0x24u8; 16];
+		let mut sequence_number = 0u32;
+
+		let burst_count = 15usize;
+		let start = Instant::now();
+		let sender = tokio::spawn(async move {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+			for i in 0..burst_count {
+				feedback_tx
+					.try_send(FeedbackCommand::Rumble(RumbleCommand {
+						id: 0,
+						low_frequency: i as u16,
+						high_frequency: (i as u16).wrapping_mul(2),
+					}))
+					.unwrap();
+			}
+		});
+
+		let drained = tokio::select! {
+			Some(command) = feedback_rx.recv() => {
+				let sent = drain_feedback_rx(
+					&mut server,
+					Some(peer_id),
+					&key,
+					&mut sequence_number,
+					&mut feedback_rx,
+					Some(command),
+				);
+				let _ = server.flush().await;
+				sent
+			},
+			_ = server.service(Duration::from_millis(10)) => {
+				panic!("select! should wake on feedback_rx.recv()");
+			},
+		};
+
+		sender.await.unwrap();
+		let mut total_sent = drained;
+		if total_sent < burst_count {
+			total_sent += drain_feedback_rx(
+				&mut server,
+				Some(peer_id),
+				&key,
+				&mut sequence_number,
+				&mut feedback_rx,
+				None,
+			);
+			let _ = server.flush().await;
+		}
+		let elapsed = start.elapsed();
+
+		eprintln!(
+			"[measurement] feedback burst ({burst_count} commands) drained in {:?} (first pass: {drained}, total: {total_sent})",
+			elapsed
+		);
+		assert_eq!(total_sent, burst_count);
+		assert_eq!(sequence_number, burst_count as u32);
+		assert!(
+			elapsed < Duration::from_millis(50),
+			"15-command burst should drain without 10ms per-item poll delay (got {elapsed:?})"
+		);
+	}
 }
