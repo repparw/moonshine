@@ -4,11 +4,12 @@ use aes_gcm::{
 };
 use fec_rs::ReedSolomon;
 use std::collections::{HashMap, hash_map::Entry};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::session::SessionKeysReceiver;
 
-use crate::session::stream::video::shard_batch::{ShardBatch, ShardBuf};
+use crate::session::stream::video::shard_batch::{ShardBatch, ShardBuf, ShardPool};
 
 /// Maximum allowed number of shards in the encoder (data + parity).
 pub(crate) const MAX_SHARDS: usize = 255;
@@ -142,6 +143,8 @@ fn copy_header_and_data(
 
 pub(crate) struct Packetizer {
 	fec_encoders: HashMap<(usize, usize), ReedSolomon>,
+	/// Bounded pool of reusable contiguous frame buffers.
+	shard_pool: Arc<ShardPool>,
 	/// Watch channel for encryption keys — read eagerly per `packetize()` call.
 	keys_rx: SessionKeysReceiver,
 	/// Whether video encryption is enabled by the client.
@@ -158,6 +161,7 @@ impl Packetizer {
 	pub fn new(encrypt: bool, keys_rx: SessionKeysReceiver) -> Self {
 		Self {
 			fec_encoders: HashMap::new(),
+			shard_pool: Arc::new(ShardPool::new()),
 			keys_rx,
 			encrypt,
 			cipher: None,
@@ -209,7 +213,7 @@ impl Packetizer {
 	/// Packetize an encoded frame into a batch of network-ready shards.
 	///
 	/// Returns a `ShardBatch` containing all data + parity shards packed
-	/// contiguously in a single allocation per block.
+	/// contiguously in a single pooled buffer for the entire frame.
 	#[allow(clippy::too_many_arguments)]
 	pub fn packetize(
 		&mut self,
@@ -277,26 +281,43 @@ impl Packetizer {
 
 		tracing::trace!("Sending {nr_blocks} blocks of video data.");
 
-		// Accumulate all blocks into a single batch.
-		let mut all_shards = ShardBatch::empty();
-
-		let mut total_alloc_us = 0u128;
-		let mut total_data_write_us = 0u128;
-		let mut total_fec_encoder_us = 0u128;
-		let mut total_fec_compute_us = 0u128;
-		let mut total_fec_headers_us = 0u128;
-		let mut total_extend_us = 0u128;
-
-		for block_index in 0..nr_blocks {
+		// Pre-compute per-block geometry so the entire frame fits in one pooled buffer.
+		let mut block_plans = [(0usize, 0usize, 0usize, 0usize, 0usize); MAX_FEC_BLOCKS];
+		let mut total_frame_shards = 0usize;
+		for (block_index, plan) in block_plans.iter_mut().enumerate().take(nr_blocks) {
 			let start = block_index * shards_per_block + block_index.min(larger_blocks);
 			let end = start + shards_per_block + usize::from(block_index < larger_blocks);
 
 			let nr_data_shards = end - start;
 			assert!(nr_data_shards != 0);
 
-			let (nr_parity_shards, fec_percentage) =
+			let (nr_parity_shards, block_fec_percentage) =
 				fec_parameters(nr_data_shards, fec_percentage, minimum_fec_packets);
 
+			*plan = (start, end, nr_data_shards, nr_parity_shards, block_fec_percentage);
+			total_frame_shards += nr_data_shards + nr_parity_shards;
+		}
+
+		// Single pooled allocation for all shards across all blocks in this frame.
+		let t_alloc = Instant::now();
+		let mut shard_buf = ShardBuf::from_pool(
+			Arc::clone(&self.shard_pool),
+			total_frame_shards,
+			requested_shard_size,
+			prefix_size,
+		);
+		let total_alloc_us = t_alloc.elapsed().as_micros();
+
+		let mut total_data_write_us = 0u128;
+		let mut total_fec_encoder_us = 0u128;
+		let mut total_fec_compute_us = 0u128;
+		let mut total_fec_headers_us = 0u128;
+
+		let mut block_shard_offset = 0usize;
+
+		for (block_index, &(start, end, nr_data_shards, nr_parity_shards, fec_percentage)) in
+			block_plans[..nr_blocks].iter().enumerate()
+		{
 			let t_fec_encoder = Instant::now();
 			let encoder = if nr_parity_shards > 0 {
 				Some(self.get_fec_encoder(nr_data_shards, nr_parity_shards)?)
@@ -309,25 +330,23 @@ impl Packetizer {
 				"Sending block {block_index} with {nr_data_shards} data shards and {nr_parity_shards} parity shards."
 			);
 
-			// Single allocation for all shards in this block (data + parity), zeroed.
 			let total_shards = nr_data_shards + nr_parity_shards;
-			let t_alloc = Instant::now();
-			let mut shard_buf = ShardBuf::new(total_shards, requested_shard_size, prefix_size);
-			total_alloc_us += t_alloc.elapsed().as_micros();
 
 			let t_data_write = Instant::now();
 
-			// Write data shards directly into the flat buffer.
+			// Write data shards directly into the flat frame buffer.
 			for (block_shard_index, data_shard_index) in (start..end).enumerate() {
 				let payload_start = data_shard_index * requested_shard_payload_size;
 				let payload_len = requested_shard_payload_size.min(packet_data_len - payload_start);
 
-				let shard = shard_buf.shard_mut(block_shard_index);
+				let shard = shard_buf.shard_mut(block_shard_offset + block_shard_index);
 
 				// Write RTP header.
 				write_rtp_header(shard, *sequence_number as u16, rtp_timestamp);
 
-				// Padding (4 bytes of zeros) is already zeroed.
+				// Explicitly zero the 4-byte padding between RTP header and NvVideoPacket
+				// because pooled buffers may contain stale bytes from previous frames.
+				shard[RTP_HEADER_SIZE..NV_PACKET_OFFSET].fill(0);
 
 				// Write NvVideoPacket header.
 				let mut flags = RtpFlag::ContainsPicData as u8;
@@ -355,18 +374,19 @@ impl Packetizer {
 					payload_len,
 				);
 
-				// Remaining bytes are already zero (padding for undersized last shard).
+				// Explicitly zero trailing padding for an undersized last shard.
+				if payload_len < requested_shard_payload_size {
+					shard[PAYLOAD_OFFSET + payload_len..].fill(0);
+				}
 
 				*sequence_number += 1;
 			}
 
-			// Parity shards are already zeroed from ShardBuf::new().
-
 			total_data_write_us += t_data_write.elapsed().as_micros();
 
 			if let Some(encoder) = encoder {
-				// Create FEC-compatible slice views into the flat buffer.
-				let mut fec_slices = shard_buf.as_fec_slices();
+				// Create FEC-compatible slice views into this block's range of the frame buffer.
+				let mut fec_slices = shard_buf.as_fec_slices_range(block_shard_offset, total_shards);
 
 				let t_fec_compute = Instant::now();
 
@@ -381,7 +401,7 @@ impl Packetizer {
 				// Write headers for parity shards. FEC overwrites the entire shard
 				// content, so we patch the fields Moonlight needs afterward.
 				for block_shard_index in 0..nr_parity_shards {
-					let shard = shard_buf.shard_mut(nr_data_shards + block_shard_index);
+					let shard = shard_buf.shard_mut(block_shard_offset + nr_data_shards + block_shard_index);
 
 					// RTP header.
 					shard[0] = 0x90;
@@ -406,6 +426,8 @@ impl Packetizer {
 			// Encrypt each shard if video encryption is enabled.
 			if let Some(cipher) = &self.cipher {
 				for shard_index in 0..total_shards {
+					let frame_shard_index = block_shard_offset + shard_index;
+
 					// Build the 12-byte IV: bytes 0..8 = counter (LE), byte 11 = 'V'.
 					let mut iv = [0u8; 12];
 					iv[..8].copy_from_slice(&self.gcm_iv_counter.to_le_bytes());
@@ -415,31 +437,29 @@ impl Packetizer {
 					let nonce = Nonce::from_slice(&iv);
 
 					// Encrypt the shard data in-place, returning a detached 16-byte tag.
-					let shard_data = shard_buf.shard_mut(shard_index);
+					let shard_data = shard_buf.shard_mut(frame_shard_index);
 					let tag = cipher
 						.encrypt_in_place_detached(nonce, b"", shard_data)
 						.map_err(|e| tracing::warn!("Failed to encrypt video shard: {e}"))?;
 
 					// Fill the encryption prefix: iv(12) + frameNumber(4) + tag(16).
-					let prefix = shard_buf.prefix_mut(shard_index);
+					let prefix = shard_buf.prefix_mut(frame_shard_index);
 					prefix[..12].copy_from_slice(&iv);
 					prefix[12..16].copy_from_slice(&frame_number.to_le_bytes());
 					prefix[16..32].copy_from_slice(&tag);
 				}
 			}
 
-			let t_extend = Instant::now();
-			all_shards.extend(shard_buf.into_batch());
-			total_extend_us += t_extend.elapsed().as_micros();
+			block_shard_offset += total_shards;
 
 			tracing::trace!("Finished sending frame {frame_number}.");
 		}
 
 		tracing::trace!(
-			"Packetize breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us} fec_encoder_us={total_fec_encoder_us} fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us} extend_us={total_extend_us}",
+			"Packetize breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us} fec_encoder_us={total_fec_encoder_us} fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us}",
 		);
 
-		Ok(all_shards)
+		Ok(shard_buf.into_batch())
 	}
 
 	fn get_fec_encoder(&mut self, nr_data_shards: usize, nr_parity_shards: usize) -> Result<&mut ReedSolomon, ()> {
@@ -559,5 +579,234 @@ mod tests {
 				assert!(parity > 0, "{data_shards} data packets, minimum {minimum}");
 			}
 		}
+	}
+
+	fn encrypted_packetizer() -> Packetizer {
+		let (_, keys) = tokio::sync::watch::channel(crate::session::SessionKeyData {
+			remote_input_key: vec![0x42; 16],
+			remote_input_key_id: 1,
+		});
+		Packetizer::new(true, keys)
+	}
+
+	fn synthetic_payload(len: usize) -> Vec<u8> {
+		(0..len)
+			.map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xff) as u8)
+			.collect()
+	}
+
+	#[test]
+	fn poisoned_pool_matches_fresh_plaintext_wire_output() {
+		// Cover tiny undersized single-shard (17 B), exact single-shard, partial multi-block
+		// with FEC, and a 4.8 MB 0-parity stress frame.
+		let packet_size = 1392;
+		let cases: &[(usize, u32, u8)] = &[
+			(17, 2, 20),
+			(1368, 2, 20),
+			(50_000, 2, 20),
+			(350_000, 2, 20),
+			(950_000, 2, 20),
+			(4_800_000, 2, 20),
+		];
+
+		for &(payload_len, min_fec, fec_pct) in cases {
+			let data = synthetic_payload(payload_len);
+
+			let mut fresh = packetizer();
+			let mut fresh_seq = 1000;
+			let expected = fresh
+				.packetize(
+					&data,
+					FrameType::Key,
+					packet_size,
+					min_fec,
+					fec_pct,
+					7,
+					&mut fresh_seq,
+					90_000,
+					12,
+				)
+				.unwrap();
+
+			for poison in [0xAAu8, 0xCCu8] {
+				let mut pooled = packetizer();
+				// Seed an oversized poisoned buffer so every byte in the active range
+				// starts non-zero and must be overwritten by packetize().
+				pooled
+					.shard_pool
+					.seed_raw(vec![poison; expected.as_bytes().len() + 4096]);
+
+				let mut pooled_seq = 1000;
+				let actual = pooled
+					.packetize(
+						&data,
+						FrameType::Key,
+						packet_size,
+						min_fec,
+						fec_pct,
+						7,
+						&mut pooled_seq,
+						90_000,
+						12,
+					)
+					.unwrap();
+
+				assert_eq!(pooled_seq, fresh_seq, "payload={payload_len}, poison={poison:#x}");
+				assert_eq!(
+					actual.shard_size(),
+					expected.shard_size(),
+					"payload={payload_len}, poison={poison:#x}"
+				);
+				assert_eq!(
+					actual.shard_count(),
+					expected.shard_count(),
+					"payload={payload_len}, poison={poison:#x}"
+				);
+				assert_eq!(
+					actual.as_bytes(),
+					expected.as_bytes(),
+					"wire mismatch for payload={payload_len}, poison={poison:#x}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn poisoned_pool_matches_fresh_encrypted_wire_output_and_decrypts() {
+		let packet_size = 1392;
+		let key = Key::<Aes128Gcm>::from_slice(&[0x42; 16]);
+		let verifier_cipher = Aes128Gcm::new(key);
+
+		for &(payload_len, frame_number) in &[(17usize, 1u32), (45_000, 2), (380_000, 3)] {
+			let data = synthetic_payload(payload_len);
+
+			let mut fresh = encrypted_packetizer();
+			let mut fresh_seq = 500;
+			let expected = fresh
+				.packetize(
+					&data,
+					FrameType::Predicted,
+					packet_size,
+					2,
+					20,
+					frame_number,
+					&mut fresh_seq,
+					123_456,
+					5,
+				)
+				.unwrap();
+
+			for poison in [0xAAu8, 0xCCu8] {
+				let mut pooled = encrypted_packetizer();
+				pooled
+					.shard_pool
+					.seed_raw(vec![poison; expected.as_bytes().len() + 4096]);
+
+				let mut pooled_seq = 500;
+				let actual = pooled
+					.packetize(
+						&data,
+						FrameType::Predicted,
+						packet_size,
+						2,
+						20,
+						frame_number,
+						&mut pooled_seq,
+						123_456,
+						5,
+					)
+					.unwrap();
+
+				assert_eq!(pooled_seq, fresh_seq, "payload={payload_len}, poison={poison:#x}");
+				assert_eq!(
+					actual.as_bytes(),
+					expected.as_bytes(),
+					"encrypted wire mismatch for payload={payload_len}, poison={poison:#x}"
+				);
+
+				// Decrypt every shard and verify the authentication tag, frame number prefix,
+				// and zeroed RTP-to-NvVideoPacket padding.
+				for shard in actual.as_bytes().chunks_exact(actual.shard_size()) {
+					let iv = &shard[..12];
+					let prefix_frame_number = u32::from_le_bytes(shard[12..16].try_into().unwrap());
+					let tag = aes_gcm::Tag::from_slice(&shard[16..32]);
+					assert_eq!(prefix_frame_number, frame_number);
+
+					let mut plaintext = shard[ENC_PREFIX_SIZE..].to_vec();
+					verifier_cipher
+						.decrypt_in_place_detached(Nonce::from_slice(iv), b"", &mut plaintext, tag)
+						.expect("AES-128-GCM decryption failed");
+					assert_eq!(plaintext[0], 0x90);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn burst_buffer_not_retained_and_pool_is_bounded() {
+		use crate::session::stream::video::shard_batch::{MAX_POOLED_BUFFER_BYTES, MAX_POOLED_BUFFERS};
+
+		let mut pkt = packetizer();
+		let mut seq = 0;
+
+		// A 4.8 MB frame exceeds MAX_POOLED_BUFFER_BYTES (2 MiB) and must be freed on drop.
+		let burst = synthetic_payload(4_800_000);
+		let batch = pkt
+			.packetize(&burst, FrameType::Key, 1392, 2, 20, 1, &mut seq, 0, 0)
+			.unwrap();
+		assert!(batch.as_bytes().len() > MAX_POOLED_BUFFER_BYTES);
+		drop(batch);
+		assert_eq!(
+			pkt.shard_pool.len(),
+			0,
+			"4.8 MB burst buffer must not be retained in pool"
+		);
+
+		// Normal frames are retained up to MAX_POOLED_BUFFERS when dropped concurrently.
+		let normal = synthetic_payload(64_000);
+		let batches: Vec<ShardBatch> = (0..MAX_POOLED_BUFFERS + 2)
+			.map(|i| {
+				pkt.packetize(&normal, FrameType::Predicted, 1392, 2, 20, i as u32 + 2, &mut seq, 0, 0)
+					.unwrap()
+			})
+			.collect();
+		assert_eq!(pkt.shard_pool.len(), 0);
+		drop(batches);
+		assert_eq!(pkt.shard_pool.len(), MAX_POOLED_BUFFERS);
+	}
+
+	#[test]
+	fn frame_size_oscillation_tracks_active_len_and_reuses_buffer() {
+		let mut pkt = packetizer();
+		let mut seq = 0;
+
+		// Large frame (within 2 MiB cap) populates the pool.
+		let large = synthetic_payload(300_000);
+		let large_batch = pkt
+			.packetize(&large, FrameType::Key, 1392, 2, 20, 1, &mut seq, 0, 0)
+			.unwrap();
+		let large_bytes = large_batch.as_bytes().len();
+		drop(large_batch);
+		assert_eq!(pkt.shard_pool.len(), 1);
+
+		// Small frame checks out the large buffer; active len must reflect only the small frame.
+		let small = synthetic_payload(100);
+		let small_batch = pkt
+			.packetize(&small, FrameType::Predicted, 1392, 2, 20, 2, &mut seq, 0, 0)
+			.unwrap();
+		assert_eq!(pkt.shard_pool.len(), 0);
+		assert!(small_batch.as_bytes().len() < large_bytes);
+		assert_eq!(
+			small_batch.as_bytes().len(),
+			small_batch.shard_count() * small_batch.shard_size()
+		);
+		drop(small_batch);
+		assert_eq!(pkt.shard_pool.len(), 1);
+
+		// Dropping a ShardBuf directly without into_batch() also returns it to the pool.
+		let buf = ShardBuf::from_pool(Arc::clone(&pkt.shard_pool), 4, 1408, 0);
+		assert_eq!(pkt.shard_pool.len(), 0);
+		drop(buf);
+		assert_eq!(pkt.shard_pool.len(), 1);
 	}
 }
