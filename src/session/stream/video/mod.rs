@@ -193,10 +193,11 @@ fn keyframe_burst_bytes(bitrate: usize, fps: u32) -> usize {
 	bitrate / 8 / fps * KEYFRAME_BURST_FRAMES
 }
 
-/// Statistics line format a `frame` line follows. Version 1 is [`FrameStats`]'s fields in
+/// Statistics line format a `frame` line follows. Version 2 is [`FrameStats`]'s fields in
 /// declaration order with their own names, every duration as whole microseconds, absent durations
-/// omitted.
-pub const STATS_VERSION: u8 = 1;
+/// omitted. Version 2 splits `import` into `fence_wait` and `dmabuf_import` and adds
+/// `release_wait`.
+pub const STATS_VERSION: u8 = 2;
 
 /// Writes a duration as whole microseconds, the unit every duration in this format uses.
 fn serialize_micros<S: serde::Serializer>(duration: &std::time::Duration, serializer: S) -> Result<S::Ok, S::Error> {
@@ -244,15 +245,23 @@ pub struct FrameStats {
 	/// Time the frame spent waiting in the compositor's output channel.
 	#[serde(serialize_with = "serialize_micros")]
 	pub channel_wait: std::time::Duration,
-	/// Time spent importing the DMA-BUF into Vulkan.
+	/// CPU time spent waiting on the compositor's acquire `sync_file` fence (zero when the GPU
+	/// waits on the `sync_file` directly via `VK_KHR_external_semaphore_fd`).
 	#[serde(serialize_with = "serialize_micros")]
-	pub import: std::time::Duration,
-	/// Time spent on GPU color conversion.
+	pub fence_wait: std::time::Duration,
+	/// Time spent importing or looking up the DMA-BUF in Vulkan.
+	#[serde(serialize_with = "serialize_micros")]
+	pub dmabuf_import: std::time::Duration,
+	/// Time spent on GPU color conversion / encoder reconfiguration.
 	#[serde(serialize_with = "serialize_micros")]
 	pub convert: std::time::Duration,
 	/// Time spent submitting the frame to the asynchronous encoder.
 	#[serde(serialize_with = "serialize_micros")]
 	pub submit: std::time::Duration,
+	/// Time the encoding thread spent waiting for the GPU to release the imported DMA-BUF after
+	/// submission. Runs in parallel with `encode_wait` and is not additive into `total`.
+	#[serde(serialize_with = "serialize_micros")]
+	pub release_wait: std::time::Duration,
 	/// Time between submit completion and the packet consumer awaiting the encode future.
 	#[serde(serialize_with = "serialize_micros")]
 	pub consumer_queue: std::time::Duration,
@@ -289,6 +298,7 @@ pub struct FrameStats {
 ///
 /// Receivable through `SessionManager::bench_stats_receiver()`.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum StreamEvent {
 	/// The encoder for a new stream is ready.
 	Started(StreamInfo),
