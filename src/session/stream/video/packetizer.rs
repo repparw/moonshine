@@ -560,4 +560,190 @@ mod tests {
 			}
 		}
 	}
+
+	fn reconstruct_block_payload(block: &[&[u8]], erased_indices: &[usize]) -> Result<Vec<u8>, fec_rs::Error> {
+		let (data_shards, parity_shards) = counts(block[0]);
+		assert_eq!(block.len(), data_shards + parity_shards);
+		let rs = ReedSolomon::new(data_shards, parity_shards)?;
+		let mut shards: Vec<Option<Vec<u8>>> = block
+			.iter()
+			.enumerate()
+			.map(|(index, packet)| {
+				if erased_indices.contains(&index) {
+					None
+				} else {
+					Some(packet[PAYLOAD_OFFSET..].to_vec())
+				}
+			})
+			.collect();
+		rs.reconstruct(&mut shards)?;
+		Ok(shards
+			.into_iter()
+			.take(data_shards)
+			.flat_map(|shard| shard.unwrap())
+			.collect())
+	}
+
+	#[test]
+	fn boundary_layouts_for_default_and_lan_profiles() {
+		let cases_20 = [
+			(212, vec![(212, 43)]),
+			(213, vec![(107, 22), (106, 22)]),
+			(228, vec![(114, 23), (114, 23)]),
+			(231, vec![(116, 24), (115, 23)]),
+			(232, vec![(116, 24), (116, 24)]),
+		];
+		let cases_10 = [
+			(212, vec![(212, 22)]),
+			(213, vec![(213, 22)]),
+			(228, vec![(228, 23)]),
+			(231, vec![(231, 24)]),
+			(232, vec![(116, 12), (116, 12)]),
+		];
+
+		for (percentage, cases) in [(20u8, &cases_20[..]), (10u8, &cases_10[..])] {
+			for (shards, expected) in cases {
+				let batch = packetizer()
+					.packetize(&frame(*shards), FrameType::Key, 80, 2, percentage, 1, &mut 0, 0, 0)
+					.unwrap();
+				let wire: Vec<_> = blocks(&batch).iter().map(|block| counts(block[0])).collect();
+				assert_eq!(wire, *expected, "{shards} shards at {percentage}% FEC");
+			}
+		}
+	}
+
+	#[test]
+	fn minimum_fec_packets_respected_under_default_and_lan_profiles() {
+		for percentage in [20u8, 10u8] {
+			for minimum in [1u32, 2u32] {
+				for shards in [1usize, 5, 10, 212, 228, 231, 232] {
+					let batch = packetizer()
+						.packetize(
+							&frame(shards),
+							FrameType::Predicted,
+							80,
+							minimum,
+							percentage,
+							1,
+							&mut 0,
+							0,
+							0,
+						)
+						.unwrap();
+					for block in blocks(&batch) {
+						let (data, parity) = counts(block[0]);
+						assert_eq!(block.len(), data + parity);
+						assert!(
+							parity >= minimum as usize,
+							"{shards} shards at {percentage}% FEC with minimum {minimum}: got {parity}"
+						);
+						assert!(
+							data + parity <= MAX_SHARDS,
+							"{shards} shards at {percentage}% FEC exceeded MAX_SHARDS: {data}+{parity}"
+						);
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn warm_up_eliminates_cold_encoder_misses_for_default_and_lan_profiles() {
+		for percentage in [20u8, 10u8] {
+			for minimum in [1u32, 2u32] {
+				let mut p = packetizer();
+				p.warm_up(percentage, minimum);
+				let warmed_entries = p.fec_encoders.len();
+				assert!(warmed_entries > 0);
+
+				let mut sequence = 0u32;
+				for (frame_number, shards) in [1usize, 5, 10, 212, 213, 228, 231, 232, 600, 900]
+					.into_iter()
+					.enumerate()
+				{
+					p.packetize(
+						&frame(shards),
+						FrameType::Key,
+						80,
+						minimum,
+						percentage,
+						frame_number as u32 + 1,
+						&mut sequence,
+						0,
+						0,
+					)
+					.unwrap();
+				}
+
+				assert_eq!(
+					p.fec_encoders.len(),
+					warmed_entries,
+					"cold FEC encoder miss at {percentage}% FEC (minimum={minimum})"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn reed_solomon_burst_recovery_across_block_boundaries() {
+		for percentage in [20u8, 10u8] {
+			for shards in [212usize, 213, 228, 231, 232] {
+				let original = frame(shards);
+				let batch = packetizer()
+					.packetize(&original, FrameType::Key, 80, 2, percentage, 1, &mut 0, 0, 0)
+					.unwrap();
+				let frame_blocks = blocks(&batch);
+
+				// Recovering a contiguous burst of `parity` erasures in each block succeeds.
+				let mut recovered = Vec::new();
+				for block in &frame_blocks {
+					let (_, parity) = counts(block[0]);
+					let erased: Vec<usize> = (0..parity).collect();
+					recovered.extend_from_slice(
+						&reconstruct_block_payload(block, &erased).expect("burst of parity shards should recover"),
+					);
+
+					// One more erasure in the same block exceeds Reed-Solomon capacity.
+					let over_capacity: Vec<usize> = (0..=parity).collect();
+					assert!(
+						reconstruct_block_payload(block, &over_capacity).is_err(),
+						"burst of parity + 1 should fail ({shards} shards, {percentage}% FEC)"
+					);
+				}
+				assert_eq!(
+					&recovered[VIDEO_FRAME_HEADER_SIZE..],
+					&original[..],
+					"reconstructed frame mismatch ({shards} shards, {percentage}% FEC)"
+				);
+			}
+		}
+
+		// Explicitly verify 228-shard split-burst behavior:
+		// - 20% FEC splits into two 114+23 blocks and recovers 12+12=24 erasures spanning the boundary.
+		// - 10% FEC uses one 228+23 block and recovers 23 erasures, failing at 24.
+		let original_228 = frame(228);
+
+		let batch_20 = packetizer()
+			.packetize(&original_228, FrameType::Key, 80, 2, 20, 1, &mut 0, 0, 0)
+			.unwrap();
+		let blocks_20 = blocks(&batch_20);
+		assert_eq!(blocks_20.len(), 2);
+		let mut recovered_20 = Vec::new();
+		let erased_block_0: Vec<usize> = (102..114).collect();
+		let erased_block_1: Vec<usize> = (0..12).collect();
+		recovered_20.extend_from_slice(&reconstruct_block_payload(&blocks_20[0], &erased_block_0).unwrap());
+		recovered_20.extend_from_slice(&reconstruct_block_payload(&blocks_20[1], &erased_block_1).unwrap());
+		assert_eq!(&recovered_20[VIDEO_FRAME_HEADER_SIZE..], &original_228[..]);
+
+		let batch_10 = packetizer()
+			.packetize(&original_228, FrameType::Key, 80, 2, 10, 1, &mut 0, 0, 0)
+			.unwrap();
+		let blocks_10 = blocks(&batch_10);
+		assert_eq!(blocks_10.len(), 1);
+		let erased_23: Vec<usize> = (0..23).collect();
+		let recovered_10 = reconstruct_block_payload(&blocks_10[0], &erased_23).unwrap();
+		assert_eq!(&recovered_10[VIDEO_FRAME_HEADER_SIZE..], &original_228[..]);
+		let erased_24: Vec<usize> = (0..24).collect();
+		assert!(reconstruct_block_payload(&blocks_10[0], &erased_24).is_err());
+	}
 }

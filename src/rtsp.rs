@@ -478,7 +478,7 @@ impl RtspServer {
 		// stream's FEC and other traffic inside it.
 		let video_bitrate = video_bitrate_within(
 			bitrate,
-			self.video_config.fec_percentage,
+			self.video_config.effective_fec_percentage(),
 			audio_config.stream_config.bitrate as usize,
 		);
 		tracing::info!(

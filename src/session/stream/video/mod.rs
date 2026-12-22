@@ -55,8 +55,15 @@ pub struct VideoStreamConfig {
 	/// Port to use for streaming video data.
 	pub port: u16,
 
-	/// What percentage of data packets should be parity packets.
-	pub fec_percentage: u8,
+	/// Preset FEC parity profile for the video stream.
+	#[serde(default)]
+	pub fec_profile: FecProfile,
+
+	/// Optional explicit override for what percentage of data packets should be parity packets.
+	///
+	/// When omitted, the effective percentage comes from [`Self::fec_profile`].
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub fec_percentage: Option<u8>,
 
 	/// Whether to enable video stream encryption (AES-128-GCM).
 	#[serde(default)]
@@ -102,6 +109,27 @@ pub struct VideoStreamConfig {
 	pub rate_control: RateControlMode,
 }
 
+/// Preset FEC parity budget for the video stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FecProfile {
+	/// Default 20% FEC parity for mixed and Wi-Fi networks.
+	#[default]
+	Default,
+	/// Opt-in 10% FEC parity for low-loss wired LAN links.
+	Lan,
+}
+
+impl FecProfile {
+	/// The FEC parity percentage for this profile.
+	pub const fn percentage(self) -> u8 {
+		match self {
+			Self::Default => 20,
+			Self::Lan => 10,
+		}
+	}
+}
+
 /// How the encoder holds the stream to its bitrate. Either way, no frame goes
 /// over the per-frame budget (bitrate / frame rate).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +155,12 @@ const MIN_PACKET_SIZE: usize = 200;
 const MAX_PACKET_SIZE: usize = 65_471;
 
 impl VideoStreamConfig {
+	/// Effective FEC parity percentage, using [`Self::fec_percentage`] when explicitly set
+	/// and falling back to [`Self::fec_profile`] otherwise.
+	pub fn effective_fec_percentage(&self) -> u8 {
+		self.fec_percentage.unwrap_or_else(|| self.fec_profile.percentage())
+	}
+
 	/// Whether a negotiated packet size is safe to packetize with.
 	pub(crate) fn valid_packet_size(size: usize) -> bool {
 		(MIN_PACKET_SIZE..=MAX_PACKET_SIZE).contains(&size)
@@ -156,7 +190,8 @@ impl Default for VideoStreamConfig {
 	fn default() -> Self {
 		Self {
 			port: 47998,
-			fec_percentage: 20,
+			fec_profile: FecProfile::default(),
+			fec_percentage: None,
 			encrypt: false,
 			log_frame_spikes: false,
 			max_packet_size: 0,
@@ -946,5 +981,70 @@ mod tests {
 	#[test]
 	fn undersized_cap_is_ignored() {
 		assert_eq!(config(50).clamp_packet_size(1392), 1392);
+	}
+
+	#[test]
+	fn fec_profile_and_override_precedence() {
+		let default_cfg = VideoStreamConfig::default();
+		assert_eq!(default_cfg.fec_profile, FecProfile::Default);
+		assert_eq!(default_cfg.fec_percentage, None);
+		assert_eq!(default_cfg.effective_fec_percentage(), 20);
+
+		let from_empty: VideoStreamConfig = toml::from_str("").unwrap();
+		assert_eq!(from_empty.fec_profile, FecProfile::Default);
+		assert_eq!(from_empty.fec_percentage, None);
+		assert_eq!(from_empty.effective_fec_percentage(), 20);
+
+		let lan: VideoStreamConfig = toml::from_str("fec_profile = \"lan\"\n").unwrap();
+		assert_eq!(lan.fec_profile, FecProfile::Lan);
+		assert_eq!(lan.fec_percentage, None);
+		assert_eq!(lan.effective_fec_percentage(), 10);
+
+		for explicit in [0u8, 20, 35] {
+			let toml_text = format!("fec_profile = \"lan\"\nfec_percentage = {explicit}\n");
+			let parsed: VideoStreamConfig = toml::from_str(&toml_text).unwrap();
+			assert_eq!(parsed.fec_profile, FecProfile::Lan);
+			assert_eq!(parsed.fec_percentage, Some(explicit));
+			assert_eq!(parsed.effective_fec_percentage(), explicit);
+
+			let serialized = toml::to_string(&parsed).unwrap();
+			let round_tripped: VideoStreamConfig = toml::from_str(&serialized).unwrap();
+			assert_eq!(round_tripped.fec_profile, FecProfile::Lan);
+			assert_eq!(round_tripped.fec_percentage, Some(explicit));
+			assert_eq!(round_tripped.effective_fec_percentage(), explicit);
+		}
+
+		let serialized_default = toml::to_string(&default_cfg).unwrap();
+		assert!(serialized_default.contains("fec_profile = \"default\""));
+		assert!(!serialized_default.contains("fec_percentage"));
+		let round_tripped_default: VideoStreamConfig = toml::from_str(&serialized_default).unwrap();
+		assert_eq!(round_tripped_default.effective_fec_percentage(), 20);
+
+		let serialized_lan = toml::to_string(&lan).unwrap();
+		assert!(serialized_lan.contains("fec_profile = \"lan\""));
+		assert!(!serialized_lan.contains("fec_percentage"));
+		let round_tripped_lan: VideoStreamConfig = toml::from_str(&serialized_lan).unwrap();
+		assert_eq!(round_tripped_lan.fec_profile, FecProfile::Lan);
+		assert_eq!(round_tripped_lan.fec_percentage, None);
+		assert_eq!(round_tripped_lan.effective_fec_percentage(), 10);
+	}
+
+	#[test]
+	fn video_bitrate_within_reflects_default_and_lan_profiles() {
+		let stereo = 512_000;
+		let default_fec = FecProfile::Default.percentage();
+		let lan_fec = FecProfile::Lan.percentage();
+
+		// 150 Mbps
+		assert_eq!(video_bitrate_within(150_000_000, default_fec, stereo), 118_988_000);
+		assert_eq!(video_bitrate_within(150_000_000, lan_fec, stereo), 133_988_000);
+
+		// 20 Mbps
+		assert_eq!(video_bitrate_within(20_000_000, default_fec, stereo), 14_988_000);
+		assert_eq!(video_bitrate_within(20_000_000, lan_fec, stereo), 16_988_000);
+
+		// 1 Mbps
+		assert_eq!(video_bitrate_within(1_000_000, default_fec, stereo), 576_000);
+		assert_eq!(video_bitrate_within(1_000_000, lan_fec, stereo), 648_000);
 	}
 }

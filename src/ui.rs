@@ -181,6 +181,15 @@ const SETTINGS: &[SettingSpec] = &[
 		),
 		"/dev/dri/renderD128",
 	),
+	setting(
+		"fec_profile",
+		&["stream", "video", "fec_profile"],
+		VIDEO,
+		"Error correction profile",
+		"Preset parity budget for repairing lost packets. Default (20%) is recommended for Wi-Fi; LAN (10%) lowers overhead on wired links.",
+		Kind::Choice(&[("default", "Default (20%)"), ("lan", "LAN (10%)")]),
+		Effect::NextStream,
+	),
 	bounded(
 		setting(
 			"fec_percentage",
@@ -857,10 +866,7 @@ impl UiBackend {
 		SETTINGS
 			.iter()
 			.map(|spec| {
-				let mut value = spec.path.iter().fold(&values, |value, key| &value[*key]).clone();
-				if value.is_null() && matches!(spec.kind, Kind::Text | Kind::OptionalText) {
-					value = Value::String(String::new());
-				}
+				let value = setting_value(config, &values, spec);
 				Setting {
 					key: spec.key.to_string(),
 					group: spec.group.to_string(),
@@ -980,9 +986,7 @@ impl UiBackend {
 
 		let config = self
 			.edit_config(|document, _| {
-				for (spec, value) in edits {
-					set_setting(document, spec, value);
-				}
+				apply_setting_edits(document, &edits);
 				Ok(())
 			})
 			.await?;
@@ -1134,6 +1138,29 @@ fn set_value(table: &mut Table, key: &str, value: impl Into<toml_edit::Value>) {
 		*existing = value;
 	} else {
 		table.insert(key, Item::Value(value));
+	}
+}
+
+fn setting_value(config: &Config, values: &Value, spec: &SettingSpec) -> Value {
+	if spec.key == "fec_percentage" {
+		return Value::from(config.stream.video.effective_fec_percentage());
+	}
+	let mut value = spec.path.iter().fold(values, |value, key| &value[*key]).clone();
+	if value.is_null() && matches!(spec.kind, Kind::Text | Kind::OptionalText) {
+		value = Value::String(String::new());
+	}
+	value
+}
+
+fn apply_setting_edits(document: &mut DocumentMut, edits: &[(&SettingSpec, Value)]) {
+	let profile_changed = edits.iter().any(|(spec, _)| spec.key == "fec_profile");
+	let percentage_changed = edits.iter().any(|(spec, _)| spec.key == "fec_percentage");
+	for (spec, value) in edits {
+		set_setting(document, spec, value.clone());
+	}
+	if profile_changed && !percentage_changed {
+		let table = table_at(document, &["stream", "video"]);
+		table.remove("fec_percentage");
 	}
 }
 
@@ -1978,7 +2005,7 @@ impl Backend for UiBackend {
 				// The bitrate is the whole stream's, like Moonlight's: FEC and audio fit within it.
 				bitrate: crate::session::stream::video::video_bitrate_within(
 					bitrate_kbps as usize * 1000,
-					self.startup.stream.video.fec_percentage,
+					self.startup.stream.video.effective_fec_percentage(),
 					AudioConfig::from_channels(audio_channels, 0, audio_channels == AudioChannels::Stereo)
 						.stream_config
 						.bitrate as usize,
@@ -1991,7 +2018,10 @@ impl Backend for UiBackend {
 			})
 			.await?;
 
-		Ok(stream_link(stream, self.startup.stream.video.fec_percentage))
+		Ok(stream_link(
+			stream,
+			self.startup.stream.video.effective_fec_percentage(),
+		))
 	}
 }
 
@@ -2192,6 +2222,55 @@ mod tests {
 		);
 		assert!(validate_setting(rate_control, Value::from("abr")).is_err());
 		assert!(validate_setting(rate_control, Value::from(1)).is_err());
+
+		let fec_profile = SETTINGS.iter().find(|spec| spec.key == "fec_profile").unwrap();
+		assert_eq!(
+			validate_setting(fec_profile, Value::from("default")).unwrap(),
+			Value::from("default")
+		);
+		assert_eq!(
+			validate_setting(fec_profile, Value::from("lan")).unwrap(),
+			Value::from("lan")
+		);
+		assert!(validate_setting(fec_profile, Value::from("wifi")).is_err());
+		assert!(validate_setting(fec_profile, Value::from(10)).is_err());
+	}
+
+	#[test]
+	fn switching_fec_profile_clears_stale_fec_percentage() {
+		let fec_profile = SETTINGS.iter().find(|spec| spec.key == "fec_profile").unwrap();
+		let fec_percentage = SETTINGS.iter().find(|spec| spec.key == "fec_percentage").unwrap();
+
+		// Legacy config.toml with an explicit fec_percentage = 20.
+		let mut document: DocumentMut = "[stream.video]\nport = 47998\nfec_percentage = 20\n".parse().unwrap();
+		apply_setting_edits(&mut document, &[(fec_profile, Value::from("lan"))]);
+
+		let text = document.to_string();
+		assert!(text.contains("fec_profile = \"lan\""), "{text}");
+		assert!(!text.contains("fec_percentage"), "{text}");
+		let config: Config = toml::from_str(&text).unwrap();
+		assert_eq!(config.stream.video.effective_fec_percentage(), 10);
+
+		let values = serde_json::to_value(&config).unwrap();
+		assert_eq!(setting_value(&config, &values, fec_percentage), Value::from(10));
+
+		// Explicitly editing fec_percentage persists the override.
+		apply_setting_edits(&mut document, &[(fec_percentage, Value::from(25))]);
+		let text = document.to_string();
+		assert!(text.contains("fec_percentage = 25"), "{text}");
+		let config: Config = toml::from_str(&text).unwrap();
+		assert_eq!(config.stream.video.effective_fec_percentage(), 25);
+
+		// Editing both fec_profile and fec_percentage keeps the explicit override.
+		apply_setting_edits(
+			&mut document,
+			&[(fec_profile, Value::from("default")), (fec_percentage, Value::from(15))],
+		);
+		let text = document.to_string();
+		assert!(text.contains("fec_profile = \"default\""), "{text}");
+		assert!(text.contains("fec_percentage = 15"), "{text}");
+		let config: Config = toml::from_str(&text).unwrap();
+		assert_eq!(config.stream.video.effective_fec_percentage(), 15);
 	}
 
 	#[test]
@@ -2214,12 +2293,13 @@ mod tests {
 
 	#[test]
 	fn every_setting_exists_in_the_config() {
-		let values = serde_json::to_value(Config::default()).unwrap();
+		let config = Config::default();
+		let values = serde_json::to_value(&config).unwrap();
 		for spec in SETTINGS {
 			if spec.kind == Kind::OptionalText {
 				continue;
 			}
-			let value = spec.path.iter().fold(&values, |value, key| &value[*key]);
+			let value = setting_value(&config, &values, spec);
 			assert!(!value.is_null(), "{} has no value at {:?}", spec.key, spec.path);
 		}
 	}

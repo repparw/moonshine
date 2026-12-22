@@ -489,7 +489,7 @@ async fn run_packet_consumer(
 				frame_type,
 				ctx.packet_size,
 				ctx.minimum_fec_packets,
-				config.fec_percentage,
+				config.effective_fec_percentage(),
 				frame_number,
 				&mut sequence_number,
 				rtp_timestamp,
@@ -870,7 +870,7 @@ impl VideoPipelineInner {
 		};
 
 		let mut packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
-		packetizer.warm_up(self.config.fec_percentage, ctx.minimum_fec_packets);
+		packetizer.warm_up(self.config.effective_fec_percentage(), ctx.minimum_fec_packets);
 
 		// The encoder is asynchronous: each `submit()` returns a future that
 		// resolves with that frame's packet once the GPU finishes. We hand each
