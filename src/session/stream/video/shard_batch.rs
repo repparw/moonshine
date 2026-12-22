@@ -28,9 +28,14 @@ impl ShardPool {
 
 	/// Check out a buffer with at least `required_bytes` initialized bytes.
 	///
+	/// Requests exceeding [`MAX_POOLED_BUFFER_BYTES`] bypass the pool and allocate
+	/// directly so oversized bursts do not evict or reallocate warm pooled buffers.
 	/// Previously initialized bytes beyond `required_bytes` are kept in `Vec::len`
 	/// (not truncated), so frame-size oscillations do not trigger repeated zero-fills.
 	fn checkout(&self, required_bytes: usize) -> Vec<u8> {
+		if required_bytes > MAX_POOLED_BUFFER_BYTES {
+			return vec![0u8; required_bytes];
+		}
 		let mut buf = {
 			let mut buffers = self.buffers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 			buffers.pop().unwrap_or_default()
@@ -198,17 +203,12 @@ impl ShardBuf {
 			"FEC slice range {start_shard}..+{count} out of bounds for {} shards",
 			self.shard_count
 		);
-		// This is safe because each ShardSlice references a non-overlapping region
-		// within `self.data[..self.len]`.
-		let ptr = self.data.as_mut_ptr();
-		let stride = self.stride;
 		let prefix_size = self.prefix_size;
-		let data_size = self.data_size;
-		(start_shard..start_shard + count)
-			.map(|i| {
-				let slice = unsafe { std::slice::from_raw_parts_mut(ptr.add(i * stride + prefix_size), data_size) };
-				ShardSlice(slice)
-			})
+		self.data[..self.len]
+			.chunks_exact_mut(self.stride)
+			.skip(start_shard)
+			.take(count)
+			.map(|chunk| ShardSlice(&mut chunk[prefix_size..]))
 			.collect()
 	}
 

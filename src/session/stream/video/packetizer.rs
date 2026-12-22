@@ -674,6 +674,7 @@ mod tests {
 	#[test]
 	fn poisoned_pool_matches_fresh_encrypted_wire_output_and_decrypts() {
 		let packet_size = 1392;
+		let requested_shard_payload_size = packet_size - NV_VIDEO_PACKET_SIZE;
 		let key = Key::<Aes128Gcm>::from_slice(&[0x42; 16]);
 		let verifier_cipher = Aes128Gcm::new(key);
 
@@ -725,7 +726,9 @@ mod tests {
 				);
 
 				// Decrypt every shard and verify the authentication tag, frame number prefix,
-				// and zeroed RTP-to-NvVideoPacket padding.
+				// zeroed RTP-to-NvVideoPacket padding (bytes 12..16) on data shards, and
+				// zeroed unused payload tail on the final data shard separately from parity.
+				let mut decrypted_blocks = BTreeMap::<u8, Vec<Vec<u8>>>::new();
 				for shard in actual.as_bytes().chunks_exact(actual.shard_size()) {
 					let iv = &shard[..12];
 					let prefix_frame_number = u32::from_le_bytes(shard[12..16].try_into().unwrap());
@@ -736,9 +739,180 @@ mod tests {
 					verifier_cipher
 						.decrypt_in_place_detached(Nonce::from_slice(iv), b"", &mut plaintext, tag)
 						.expect("AES-128-GCM decryption failed");
-					assert_eq!(plaintext[0], 0x90);
+					let block_index = (plaintext[27] >> 4) & 3;
+					decrypted_blocks.entry(block_index).or_default().push(plaintext);
 				}
+
+				let mut reconstructed = Vec::new();
+				let mut last_data_shard: Option<Vec<u8>> = None;
+				for block in decrypted_blocks.into_values() {
+					let (nr_data, nr_parity) = counts(&block[0]);
+					assert_eq!(
+						block.len(),
+						nr_data + nr_parity,
+						"payload={payload_len}, poison={poison:#x}"
+					);
+
+					for (data_idx, data_shard) in block[..nr_data].iter().enumerate() {
+						assert_eq!(data_shard[0], 0x90);
+						assert_eq!(data_shard[1], 0);
+						assert_eq!(
+							&data_shard[RTP_HEADER_SIZE..NV_PACKET_OFFSET],
+							&[0u8; PADDING_SIZE],
+							"non-zero RTP padding on decrypted data shard {data_idx}, payload={payload_len}, poison={poison:#x}"
+						);
+						let fec_info = u32::from_le_bytes(data_shard[28..32].try_into().unwrap()) as usize;
+						assert_eq!((fec_info >> 12) & 0x3ff, data_idx);
+						reconstructed.extend_from_slice(&data_shard[PAYLOAD_OFFSET..]);
+					}
+					last_data_shard = block[..nr_data].last().cloned();
+
+					for (parity_idx, parity_shard) in block[nr_data..].iter().enumerate() {
+						assert_eq!(parity_shard[0], 0x90);
+						assert_eq!(parity_shard[1], 0);
+						let fec_info = u32::from_le_bytes(parity_shard[28..32].try_into().unwrap()) as usize;
+						assert_eq!((fec_info >> 12) & 0x3ff, nr_data + parity_idx);
+					}
+				}
+
+				assert_eq!(
+					&reconstructed[VIDEO_FRAME_HEADER_SIZE..VIDEO_FRAME_HEADER_SIZE + payload_len],
+					data.as_slice(),
+					"decrypted payload mismatch for payload={payload_len}, poison={poison:#x}"
+				);
+
+				let total_stream_len = VIDEO_FRAME_HEADER_SIZE + payload_len;
+				let last_payload_len = match total_stream_len % requested_shard_payload_size {
+					0 => requested_shard_payload_size,
+					rem => rem,
+				};
+				let final_data_shard = last_data_shard.expect("frame must have at least one data shard");
+				assert!(
+					last_payload_len < requested_shard_payload_size,
+					"test case payload={payload_len} should exercise trailing payload padding"
+				);
+				assert!(
+					final_data_shard[PAYLOAD_OFFSET + last_payload_len..]
+						.iter()
+						.all(|&b| b == 0),
+					"non-zero trailing payload padding on final data shard, payload={payload_len}, poison={poison:#x}"
+				);
 			}
+		}
+	}
+
+	#[test]
+	fn poisoned_pool_matches_independent_expected_wire_output() {
+		let packet_size = 1392;
+		let shard_payload_size = packet_size - NV_VIDEO_PACKET_SIZE; // 1376
+		let shard_size = PAYLOAD_OFFSET + shard_payload_size; // 1408
+		let payload = synthetic_payload(17);
+		let frame_number = 7u32;
+		let seq_start = 500u32;
+		let rtp_timestamp = 123_456u32;
+		let latency = 5u16;
+
+		// Independently build the expected single data shard + 2 FEC parity shards
+		// without calling Packetizer::packetize().
+		let fec_percentage = 101usize; // minimum=2 for 1 data shard -> ceil(1 * 101 / 100) = 2
+		let mut data_shard = vec![0u8; shard_size];
+		// RTP header (bytes 0..12)
+		data_shard[0] = 0x90;
+		data_shard[1] = 0x00;
+		data_shard[2..4].copy_from_slice(&(seq_start as u16).to_be_bytes());
+		data_shard[4..8].copy_from_slice(&rtp_timestamp.to_be_bytes());
+		data_shard[8..12].copy_from_slice(&0u32.to_be_bytes());
+		// Bytes 12..16 remain 0 (RTP-to-NvVideoPacket padding).
+		// NvVideoPacket (bytes 16..32)
+		data_shard[16..20].copy_from_slice(&(seq_start << 8).to_le_bytes());
+		data_shard[20..24].copy_from_slice(&frame_number.to_le_bytes());
+		data_shard[24] = 0x01 | 0x02 | 0x04; // ContainsPicData | EndOfFrame | StartOfFrame
+		data_shard[25] = 0x00;
+		data_shard[26] = 0x10;
+		data_shard[27] = 0x00; // block 0 of 1
+		let data_fec_info = ((1usize << 22) | (fec_percentage << 4)) as u32;
+		data_shard[28..32].copy_from_slice(&data_fec_info.to_le_bytes());
+		// VideoFrameHeader (bytes 32..40)
+		data_shard[32] = 0x01;
+		data_shard[33..35].copy_from_slice(&latency.to_le_bytes());
+		data_shard[35] = FrameType::Predicted as u8;
+		data_shard[36..40].copy_from_slice(&((VIDEO_FRAME_HEADER_SIZE + payload.len()) as u32).to_le_bytes());
+		// Payload (bytes 40..57); remaining bytes 57..1408 stay 0.
+		data_shard[40..40 + payload.len()].copy_from_slice(&payload);
+
+		let mut shards = vec![data_shard, vec![0u8; shard_size], vec![0u8; shard_size]];
+		ReedSolomon::new(1, 2).unwrap().encode(&mut shards).unwrap();
+		for (parity_idx, parity_shard) in shards[1..].iter_mut().enumerate() {
+			let seq = (seq_start + 1 + parity_idx as u32) as u16;
+			parity_shard[0] = 0x90;
+			parity_shard[1] = 0x00;
+			parity_shard[2..4].copy_from_slice(&seq.to_be_bytes());
+			parity_shard[20..24].copy_from_slice(&frame_number.to_le_bytes());
+			parity_shard[27] = 0x00;
+			let parity_fec_info = (((1 + parity_idx) << 12) | (1 << 22) | (fec_percentage << 4)) as u32;
+			parity_shard[28..32].copy_from_slice(&parity_fec_info.to_le_bytes());
+		}
+
+		let expected_plaintext_wire: Vec<u8> = shards.iter().flat_map(|s| s.iter().copied()).collect();
+
+		let key = Key::<Aes128Gcm>::from_slice(&[0x42; 16]);
+		let cipher = Aes128Gcm::new(key);
+		let mut expected_encrypted_wire = Vec::with_capacity(shards.len() * (ENC_PREFIX_SIZE + shard_size));
+		for (i, shard) in shards.iter().enumerate() {
+			let mut iv = [0u8; 12];
+			iv[..8].copy_from_slice(&(i as u64).to_le_bytes());
+			iv[11] = b'V';
+			let mut ciphertext = shard.clone();
+			let tag = cipher
+				.encrypt_in_place_detached(Nonce::from_slice(&iv), b"", &mut ciphertext)
+				.unwrap();
+			expected_encrypted_wire.extend_from_slice(&iv);
+			expected_encrypted_wire.extend_from_slice(&frame_number.to_le_bytes());
+			expected_encrypted_wire.extend_from_slice(&tag);
+			expected_encrypted_wire.extend_from_slice(&ciphertext);
+		}
+
+		for poison in [0xAAu8, 0xCCu8] {
+			let mut plain = packetizer();
+			plain
+				.shard_pool
+				.seed_raw(vec![poison; expected_plaintext_wire.len() + 4096]);
+			let mut seq = seq_start;
+			let actual_plain = plain
+				.packetize(
+					&payload,
+					FrameType::Predicted,
+					packet_size,
+					2,
+					20,
+					frame_number,
+					&mut seq,
+					rtp_timestamp,
+					latency,
+				)
+				.unwrap();
+			assert_eq!(seq, seq_start + 3);
+			assert_eq!(actual_plain.as_bytes(), expected_plaintext_wire.as_slice());
+
+			let mut enc = encrypted_packetizer();
+			enc.shard_pool
+				.seed_raw(vec![poison; expected_encrypted_wire.len() + 4096]);
+			let mut seq = seq_start;
+			let actual_enc = enc
+				.packetize(
+					&payload,
+					FrameType::Predicted,
+					packet_size,
+					2,
+					20,
+					frame_number,
+					&mut seq,
+					rtp_timestamp,
+					latency,
+				)
+				.unwrap();
+			assert_eq!(seq, seq_start + 3);
+			assert_eq!(actual_enc.as_bytes(), expected_encrypted_wire.as_slice());
 		}
 	}
 
@@ -749,24 +923,53 @@ mod tests {
 		let mut pkt = packetizer();
 		let mut seq = 0;
 
-		// A 4.8 MB frame exceeds MAX_POOLED_BUFFER_BYTES (2 MiB) and must be freed on drop.
-		let burst = synthetic_payload(4_800_000);
-		let batch = pkt
-			.packetize(&burst, FrameType::Key, 1392, 2, 20, 1, &mut seq, 0, 0)
+		// Normal -> oversize -> normal with a single warm buffer:
+		// the oversize burst must bypass the pool so the warm allocation survives intact.
+		let normal = synthetic_payload(64_000);
+		let warm_batch = pkt
+			.packetize(&normal, FrameType::Predicted, 1392, 2, 20, 1, &mut seq, 0, 0)
 			.unwrap();
-		assert!(batch.as_bytes().len() > MAX_POOLED_BUFFER_BYTES);
-		drop(batch);
+		let warm_ptr = warm_batch.as_bytes().as_ptr();
+		drop(warm_batch);
+		assert_eq!(pkt.shard_pool.len(), 1);
+
+		// A 4.8 MB frame exceeds MAX_POOLED_BUFFER_BYTES (2 MiB): it must bypass checkout
+		// and be freed on drop without disturbing the warm buffer in the pool.
+		let burst = synthetic_payload(4_800_000);
+		let burst_batch = pkt
+			.packetize(&burst, FrameType::Key, 1392, 2, 20, 2, &mut seq, 0, 0)
+			.unwrap();
+		assert!(burst_batch.as_bytes().len() > MAX_POOLED_BUFFER_BYTES);
+		assert_ne!(burst_batch.as_bytes().as_ptr(), warm_ptr);
 		assert_eq!(
 			pkt.shard_pool.len(),
-			0,
+			1,
+			"oversize burst must bypass checkout and leave warm buffer in pool"
+		);
+		drop(burst_batch);
+		assert_eq!(
+			pkt.shard_pool.len(),
+			1,
 			"4.8 MB burst buffer must not be retained in pool"
 		);
 
+		// The next normal frame must reuse the exact same warm allocation.
+		let reused_batch = pkt
+			.packetize(&normal, FrameType::Predicted, 1392, 2, 20, 3, &mut seq, 0, 0)
+			.unwrap();
+		assert_eq!(pkt.shard_pool.len(), 0);
+		assert_eq!(
+			reused_batch.as_bytes().as_ptr(),
+			warm_ptr,
+			"warm buffer allocation must survive an intervening oversize burst"
+		);
+		drop(reused_batch);
+		assert_eq!(pkt.shard_pool.len(), 1);
+
 		// Normal frames are retained up to MAX_POOLED_BUFFERS when dropped concurrently.
-		let normal = synthetic_payload(64_000);
 		let batches: Vec<ShardBatch> = (0..MAX_POOLED_BUFFERS + 2)
 			.map(|i| {
-				pkt.packetize(&normal, FrameType::Predicted, 1392, 2, 20, i as u32 + 2, &mut seq, 0, 0)
+				pkt.packetize(&normal, FrameType::Predicted, 1392, 2, 20, i as u32 + 4, &mut seq, 0, 0)
 					.unwrap()
 			})
 			.collect();
