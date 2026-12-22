@@ -181,6 +181,10 @@ impl UdpGsoSocket {
 
 #[cfg(test)]
 mod tests {
+	use std::io::ErrorKind;
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
 	use super::*;
 
 	fn usable_send_buffer_size(socket: &UdpGsoSocket) -> usize {
@@ -242,5 +246,173 @@ mod tests {
 				assert!(chunk.len() / shard_size <= 64, "chunk must respect segment cap");
 			}
 		}
+	}
+
+	/// Mirrors `UdpGsoSocket::send_batch_gso`'s `async_io(Interest::WRITABLE, raw_send)` contract:
+	/// a raw send bypassing Tokio leaves `WRITABLE` readiness stale, and `async_io` must clear
+	/// that stale readiness on `WouldBlock`, park without spinning, and deliver once writable.
+	#[tokio::test(flavor = "current_thread")]
+	async fn async_io_clears_stale_writability_waits_without_spinning_and_delivers() {
+		let (tx, rx) = tokio::net::UnixDatagram::pair().unwrap();
+		socket2::SockRef::from(&tx).set_send_buffer_size(4096).unwrap();
+
+		// Prime Tokio's cached WRITABLE readiness flag.
+		tx.writable().await.unwrap();
+
+		// Pre-fill the send buffer via raw socket2::SockRef::send (bypassing Tokio readiness
+		// tracking, just like quinn_udp::UdpSocketState::try_send) until WouldBlock.
+		let filler = [0xAAu8; 2048];
+		let mut prefilled = 0usize;
+		loop {
+			match socket2::SockRef::from(&tx).send(&filler) {
+				Ok(n) => {
+					assert_eq!(n, filler.len());
+					prefilled += 1;
+				},
+				Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+				Err(e) => panic!("unexpected error pre-filling socket buffer: {e}"),
+			}
+		}
+		assert!(prefilled > 0, "must pre-fill at least one datagram");
+
+		let target_payload = vec![0x5Au8; 1024];
+		let attempts = Arc::new(AtomicUsize::new(0));
+		let would_blocks = Arc::new(AtomicUsize::new(0));
+
+		let send_task = tokio::spawn({
+			let attempts = Arc::clone(&attempts);
+			let would_blocks = Arc::clone(&would_blocks);
+			let payload = target_payload.clone();
+			async move {
+				tx.async_io(tokio::io::Interest::WRITABLE, || {
+					attempts.fetch_add(1, Ordering::SeqCst);
+					let result = socket2::SockRef::from(&tx).send(&payload);
+					if matches!(&result, Err(e) if e.kind() == ErrorKind::WouldBlock) {
+						would_blocks.fetch_add(1, Ordering::SeqCst);
+					}
+					result
+				})
+				.await
+			}
+		});
+
+		// Drive scheduler turns while the peer does not drain: async_io must stay parked
+		// after clearing stale WRITABLE readiness rather than busy-spinning.
+		for _ in 0..64 {
+			tokio::task::yield_now().await;
+		}
+		assert!(
+			!send_task.is_finished(),
+			"send task must stay parked while buffer is full"
+		);
+		assert_eq!(
+			attempts.load(Ordering::SeqCst),
+			1,
+			"stale writability must cause only a single attempt before parking"
+		);
+		assert_eq!(
+			would_blocks.load(Ordering::SeqCst),
+			1,
+			"initial raw send must observe WouldBlock"
+		);
+
+		// Drain all pre-filled datagrams so the kernel signals writability.
+		let mut recv_buf = vec![0u8; 4096];
+		for _ in 0..prefilled {
+			let len = rx.recv(&mut recv_buf).await.unwrap();
+			assert_eq!(&recv_buf[..len], &filler[..]);
+		}
+
+		let sent = send_task.await.unwrap().unwrap();
+		assert_eq!(sent, target_payload.len());
+
+		let len = rx.recv(&mut recv_buf).await.unwrap();
+		assert_eq!(&recv_buf[..len], &target_payload[..]);
+
+		assert_eq!(
+			attempts.load(Ordering::SeqCst),
+			2,
+			"send task should wake once writable and succeed on the second attempt"
+		);
+		assert_eq!(
+			would_blocks.load(Ordering::SeqCst),
+			1,
+			"send task must not observe another WouldBlock after draining"
+		);
+	}
+
+	/// Verifies that a multi-packet burst sent via `async_io(Interest::WRITABLE, raw_send)`
+	/// recovers cleanly across repeated `WouldBlock` backpressure without spinning or deadlocking.
+	#[tokio::test(flavor = "current_thread")]
+	async fn async_io_delivers_multi_packet_burst_under_repeated_backpressure() {
+		const BURST_PACKETS: usize = 32;
+		const PACKET_SIZE: usize = 2048;
+
+		let (tx, rx) = tokio::net::UnixDatagram::pair().unwrap();
+		socket2::SockRef::from(&tx).set_send_buffer_size(4096).unwrap();
+
+		let attempts = Arc::new(AtomicUsize::new(0));
+		let would_blocks = Arc::new(AtomicUsize::new(0));
+		let (first_wouldblock_tx, first_wouldblock_rx) = tokio::sync::oneshot::channel::<()>();
+
+		let send_task = tokio::spawn({
+			let attempts = Arc::clone(&attempts);
+			let would_blocks = Arc::clone(&would_blocks);
+			async move {
+				let mut first_wouldblock_tx = Some(first_wouldblock_tx);
+				for seq in 0..BURST_PACKETS {
+					let mut packet = vec![(seq & 0xFF) as u8; PACKET_SIZE];
+					packet[..4].copy_from_slice(&(seq as u32).to_be_bytes());
+					let sent = tx
+						.async_io(tokio::io::Interest::WRITABLE, || {
+							attempts.fetch_add(1, Ordering::SeqCst);
+							let result = socket2::SockRef::from(&tx).send(&packet);
+							if matches!(&result, Err(e) if e.kind() == ErrorKind::WouldBlock) {
+								would_blocks.fetch_add(1, Ordering::SeqCst);
+								if let Some(signal) = first_wouldblock_tx.take() {
+									let _ = signal.send(());
+								}
+							}
+							result
+						})
+						.await
+						.unwrap();
+					assert_eq!(sent, PACKET_SIZE);
+				}
+			}
+		});
+
+		// Wait once for the sender to hit WouldBlock before draining, then yield every 4
+		// packets so the sender repeatedly encounters backpressure without deadlocking on
+		// Linux AF_UNIX EPOLLOUT watermarks.
+		first_wouldblock_rx.await.unwrap();
+
+		let mut recv_buf = vec![0u8; PACKET_SIZE];
+		for expected_seq in 0..BURST_PACKETS {
+			let len = rx.recv(&mut recv_buf).await.unwrap();
+			assert_eq!(len, PACKET_SIZE);
+			let seq = u32::from_be_bytes(recv_buf[..4].try_into().unwrap()) as usize;
+			assert_eq!(seq, expected_seq, "burst packets must arrive in order");
+			let fill = (expected_seq & 0xFF) as u8;
+			assert!(recv_buf[4..len].iter().all(|&b| b == fill), "packet payload must match");
+			if (expected_seq + 1) % 4 == 0 {
+				tokio::task::yield_now().await;
+			}
+		}
+
+		send_task.await.unwrap();
+
+		let total_attempts = attempts.load(Ordering::SeqCst);
+		let total_would_blocks = would_blocks.load(Ordering::SeqCst);
+		assert!(total_would_blocks > 0, "burst must encounter WouldBlock backpressure");
+		assert_eq!(
+			total_attempts,
+			BURST_PACKETS + total_would_blocks,
+			"every attempt must either send a packet or return WouldBlock"
+		);
+		assert!(
+			total_would_blocks <= BURST_PACKETS * 2,
+			"excessive WouldBlock count ({total_would_blocks}) indicates busy-spinning"
+		);
 	}
 }
