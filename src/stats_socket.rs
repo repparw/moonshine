@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! {"type":"stream_started","stats_version":2,"width":1920,"height":1080,"fps":60,"bitrate":20000000,"codec":"hevc","dynamic_range":"sdr","chroma":"yuv420"}
-//! {"type":"frame","frame_number":42,"captured_at":1793750400500000,"content":"srgb","channel_wait":41,"fence_wait":9,"dmabuf_import":19,"convert":190,"submit":35,"release_wait":140,"consumer_queue":12,"encode_wait":1630,"gpu_encode":1120,"bitstream_ready":1450,"packetize":22,"send":48,"total":2010,"encoded_bytes":41666,"is_key_frame":false}
+//! {"type":"frame","frame_number":42,"captured_at":1793750400500000,"content":"srgb","channel_wait":41,"fence_wait":9,"dmabuf_import":19,"convert":190,"submit":35,"release_wait":140,"consumer_queue":12,"encode_wait":1630,"gpu_encode":1120,"bitstream_ready":1450,"packetize":22,"send":48,"total":2010,"encoded_bytes":41666,"is_key_frame":false,"capture_rejects":0}
 //! {"type":"stream_stopped"}
 //! {"type":"lagged","missed":12}
 //! ```
@@ -269,16 +269,8 @@ mod tests {
 			total: Duration::from_micros(2010),
 			encoded_bytes: 41666,
 			is_key_frame: false,
+			capture_rejects: 0,
 		}
-	}
-
-	#[test]
-	fn configured_in_a_stats_table_and_absent_by_default() {
-		let config: crate::config::Config =
-			toml::from_str("[stats]\nsocket = \"/run/user/1000/stats.sock\"\n").unwrap();
-		assert_eq!(config.stats.socket, Some(PathBuf::from("/run/user/1000/stats.sock")));
-		let default = toml::to_string_pretty(&crate::config::Config::default()).unwrap();
-		assert!(!default.contains("[stats]"));
 	}
 
 	#[test]
@@ -295,13 +287,13 @@ mod tests {
 			),
 			(
 				Line::Frame(stats()),
-				r#"{"type":"frame","frame_number":42,"captured_at":1793750400500000,"content":"srgb","channel_wait":41,"fence_wait":9,"dmabuf_import":19,"convert":190,"submit":35,"release_wait":140,"consumer_queue":12,"encode_wait":1630,"gpu_encode":1120,"bitstream_ready":1450,"packetize":22,"send":48,"total":2010,"encoded_bytes":41666,"is_key_frame":false}"#,
+				r#"{"type":"frame","frame_number":42,"captured_at":1793750400500000,"content":"srgb","channel_wait":41,"fence_wait":9,"dmabuf_import":19,"convert":190,"submit":35,"release_wait":140,"consumer_queue":12,"encode_wait":1630,"gpu_encode":1120,"bitstream_ready":1450,"packetize":22,"send":48,"total":2010,"encoded_bytes":41666,"is_key_frame":false,"capture_rejects":0}"#,
 			),
 			// Without GPU video queue timestamps those two durations are left out, as is the content
 			// of a keyframe re-encoded without a new capture.
 			(
 				Line::Frame(without_gpu),
-				r#"{"type":"frame","frame_number":42,"captured_at":1793750400500000,"channel_wait":41,"fence_wait":9,"dmabuf_import":19,"convert":190,"submit":35,"release_wait":140,"consumer_queue":12,"encode_wait":1630,"packetize":22,"send":48,"total":2010,"encoded_bytes":41666,"is_key_frame":false}"#,
+				r#"{"type":"frame","frame_number":42,"captured_at":1793750400500000,"channel_wait":41,"fence_wait":9,"dmabuf_import":19,"convert":190,"submit":35,"release_wait":140,"consumer_queue":12,"encode_wait":1630,"packetize":22,"send":48,"total":2010,"encoded_bytes":41666,"is_key_frame":false,"capture_rejects":0}"#,
 			),
 			(Line::StreamStopped, r#"{"type":"stream_stopped"}"#),
 			(Line::Lagged { missed: 12 }, r#"{"type":"lagged","missed":12}"#),

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use pixelforge::pyrowave::{PyroWaveChroma, PyroWaveColor, PyroWaveConfig, PyroWaveEncoder, PyroWavePlaneFormat};
 use pixelforge::{
-	ColorRange, Conversion, DmaBuf, DmaBufImage, EncodeFuture, Encoder, Frame, PixelForgeError, Source, StreamColor,
+	ColorRange, Conversion, EncodeFuture, Encoder, Frame, PixelForgeError, RateControl, Source, StreamColor,
 	VideoContext,
 };
 
@@ -18,39 +18,15 @@ use pixelforge::{
 // One per stream, so the size of its variants does not matter.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum StreamEncoder {
-	Video {
-		encoder: Encoder,
-		/// Monotonic counter incremented whenever `reconfigure` changes the source or colour.
-		generation: u64,
-	},
+	Video(Encoder),
 	PyroWave(PyroWaveStream),
 }
 
 impl StreamEncoder {
-	/// Wrap a video codec [`Encoder`] at generation 0.
-	pub fn video(encoder: Encoder) -> Self {
-		Self::Video { encoder, generation: 0 }
-	}
-
-	/// Whether this is a hardware video codec encoder (rather than PyroWave).
-	pub fn is_video(&self) -> bool {
-		matches!(self, Self::Video { .. })
-	}
-
-	/// Monotonic generation counter, incremented whenever `reconfigure` changes
-	/// the encoder's source or stream colour. Used to invalidate cached
-	/// [`DmaBufImage`] imports and pinned zero-copy frames.
-	pub fn generation(&self) -> u64 {
-		match self {
-			Self::Video { generation, .. } => *generation,
-			Self::PyroWave(stream) => stream.generation,
-		}
-	}
-
 	/// The stream colour that frames are encoded to now.
 	pub fn color(&self) -> StreamColor {
 		match self {
-			Self::Video { encoder, .. } => encoder.config().color,
+			Self::Video(encoder) => encoder.config().color,
 			Self::PyroWave(stream) => stream.color,
 		}
 	}
@@ -58,30 +34,12 @@ impl StreamEncoder {
 	/// Tell the encoder what the next frames are, and what the stream says about them.
 	pub fn reconfigure(&mut self, source: Source, color: StreamColor) -> Result<(), PixelForgeError> {
 		match self {
-			Self::Video { encoder, generation } => {
-				let changed = (source, color) != (encoder.config().source, encoder.config().color);
-				encoder.reconfigure(source, color)?;
-				if changed {
-					*generation += 1;
-				}
-				Ok(())
-			},
+			Self::Video(encoder) => encoder.reconfigure(source, color),
 			Self::PyroWave(stream) => {
-				if (source, color) != (stream.source, stream.color) {
-					stream.source = source;
-					stream.color = color;
-					stream.generation += 1;
-				}
+				stream.source = source;
+				stream.color = color;
 				Ok(())
 			},
-		}
-	}
-
-	/// Import a producer DMA-BUF for this encoder.
-	pub fn import(&mut self, buffer: &DmaBuf) -> Result<DmaBufImage, PixelForgeError> {
-		match self {
-			Self::Video { encoder, .. } => encoder.import(buffer),
-			Self::PyroWave(stream) => stream.encoder()?.import(buffer),
 		}
 	}
 
@@ -89,14 +47,49 @@ impl StreamEncoder {
 	/// encoder always converts with pixelforge's colour converter.
 	pub fn conversion(&self) -> Option<Conversion> {
 		match self {
-			Self::Video { encoder, .. } => Some(encoder.conversion()),
+			Self::Video(encoder) => Some(encoder.conversion()),
 			Self::PyroWave(_) => None,
+		}
+	}
+
+	/// Set the bitrate, in bits per second, from the next frame on. A video encoder keeps its rate
+	/// control mode and goes on without a key frame; its peak cannot go over the one it was made
+	/// with. PyroWave's encoder is made again with the new frame budget.
+	pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), PixelForgeError> {
+		match self {
+			Self::Video(encoder) => {
+				let rate_control = match encoder.config().rate_control {
+					RateControl::Vbr { .. } => RateControl::Vbr {
+						target: bitrate,
+						max: bitrate,
+					},
+					_ => RateControl::Cbr { bitrate },
+				};
+				encoder.set_rate_control(rate_control)
+			},
+			Self::PyroWave(stream) => {
+				stream.max_frame_bytes = PyroWaveConfig::new(stream.width, stream.height, stream.chroma)
+					.with_bit_rate(u64::from(bitrate), stream.fps)
+					.max_frame_bytes
+					.min(stream.frame_limit);
+				stream.encoder = None;
+				Ok(())
+			},
+		}
+	}
+
+	/// Budget each frame from the next one on for `fps_millihz` frames a second, with a buffer of
+	/// one frame. PyroWave keeps its budget: the browser's frames come at the stream's rate.
+	pub fn set_frame_rate(&mut self, fps_millihz: u32) -> Result<(), PixelForgeError> {
+		match self {
+			Self::Video(encoder) => encoder.set_frame_rate(fps_millihz, 1000, 1_000_000 / fps_millihz.max(1)),
+			Self::PyroWave(_) => Ok(()),
 		}
 	}
 
 	/// Make the next frame a key frame. PyroWave frames all are.
 	pub fn request_idr(&mut self) {
-		if let Self::Video { encoder, .. } = self {
+		if let Self::Video(encoder) = self {
 			encoder.request_idr();
 		}
 	}
@@ -105,15 +98,23 @@ impl StreamEncoder {
 	/// must be a key frame instead. PyroWave predicts from nothing.
 	pub fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool {
 		match self {
-			Self::Video { encoder, .. } => encoder.invalidate_reference_frames(first_lost_display_order),
+			Self::Video(encoder) => encoder.invalidate_reference_frames(first_lost_display_order),
 			Self::PyroWave(_) => true,
+		}
+	}
+
+	/// The client decoded the frame shown at `display_order`, whose packet asked for an
+	/// acknowledgement. PyroWave keeps no references.
+	pub fn acknowledge_reference(&mut self, display_order: u64) {
+		if let Self::Video(encoder) = self {
+			encoder.acknowledge_reference(display_order);
 		}
 	}
 
 	/// Encode a frame.
 	pub fn submit(&mut self, frame: Frame) -> Result<PendingPacket, PixelForgeError> {
 		match self {
-			Self::Video { encoder, .. } => encoder.submit(frame).map(PendingPacket::Video),
+			Self::Video(encoder) => encoder.submit(frame).map(PendingPacket::Video),
 			Self::PyroWave(stream) => stream.submit(frame),
 		}
 	}
@@ -122,7 +123,7 @@ impl StreamEncoder {
 	/// frame when no new frame comes.
 	pub fn repeat(&mut self) -> Result<PendingPacket, PixelForgeError> {
 		match self {
-			Self::Video { encoder, .. } => encoder.repeat().map(PendingPacket::Video),
+			Self::Video(encoder) => encoder.repeat().map(PendingPacket::Video),
 			Self::PyroWave(stream) => {
 				let data = stream
 					.last
@@ -132,6 +133,7 @@ impl StreamEncoder {
 					data,
 					key_frame: true,
 					recovery_frame: false,
+					long_term: false,
 					gpu_time: None,
 					wall_latency: Duration::ZERO,
 				})))
@@ -142,7 +144,7 @@ impl StreamEncoder {
 	/// Wait for the frames submitted so far.
 	pub fn flush(&mut self) -> Result<(), PixelForgeError> {
 		match self {
-			Self::Video { encoder, .. } => encoder.flush(),
+			Self::Video(encoder) => encoder.flush(),
 			// PyroWave's submit waits for its frame.
 			Self::PyroWave(_) => Ok(()),
 		}
@@ -166,6 +168,7 @@ impl PendingPacket {
 				Ok(EncodedPacket {
 					key_frame: packet.is_key_frame(),
 					recovery_frame: packet.is_recovery_frame,
+					long_term: packet.asks_acknowledgement,
 					gpu_time: packet.stats.gpu_time_ns.map(Duration::from_nanos),
 					wall_latency: Duration::from_nanos(packet.stats.wall_latency_ns),
 					data: packet.data,
@@ -181,6 +184,8 @@ pub(super) struct EncodedPacket {
 	pub data: Vec<u8>,
 	pub key_frame: bool,
 	pub recovery_frame: bool,
+	/// A long-term reference: the client acknowledges it once it decoded it.
+	pub long_term: bool,
 	/// The encode's time on the GPU, where the encoder measures it.
 	pub gpu_time: Option<Duration>,
 	/// From the submit to the encoded frame.
@@ -196,6 +201,10 @@ pub(super) struct PyroWaveStream {
 	/// 16-bit planes, for an HDR session, whose HDR frames need them.
 	wide: bool,
 	max_frame_bytes: usize,
+	/// The most bytes a frame may have, whatever the bitrate.
+	frame_limit: usize,
+	/// The frame rate the frame budget is for.
+	fps: f64,
 	/// What the next frames are, and the stream colour to encode them to.
 	source: Source,
 	color: StreamColor,
@@ -203,8 +212,6 @@ pub(super) struct PyroWaveStream {
 	encoder: Option<(Source, StreamColor, PyroWaveEncoder)>,
 	/// The last frame, to send again.
 	last: Option<Vec<u8>>,
-	/// Monotonic counter incremented whenever `reconfigure` changes source or colour.
-	generation: u64,
 }
 
 impl PyroWaveStream {
@@ -230,12 +237,20 @@ impl PyroWaveStream {
 			max_frame_bytes: PyroWaveConfig::new(width, height, chroma)
 				.with_bit_rate(bitrate, f64::from(fps))
 				.max_frame_bytes,
+			frame_limit: usize::MAX,
+			fps: f64::from(fps),
 			source,
 			color,
 			encoder: None,
 			last: None,
-			generation: 0,
 		}
+	}
+
+	/// Keep every frame within `bytes`, such as what a client's packets can carry.
+	pub fn limit_frame_bytes(&mut self, bytes: usize) {
+		self.frame_limit = bytes;
+		self.max_frame_bytes = self.max_frame_bytes.min(bytes);
+		self.encoder = None;
 	}
 
 	/// The encoder for the current source and colour, made again when they changed.
@@ -278,6 +293,7 @@ impl PyroWaveStream {
 			data,
 			key_frame: true,
 			recovery_frame: false,
+			long_term: false,
 			gpu_time: None,
 			wall_latency,
 		})))
@@ -290,6 +306,8 @@ fn pyrowave_color(color: StreamColor) -> PyroWaveColor {
 	let (base, range) = match color {
 		StreamColor::Sdr { range } => (PyroWaveColor::SDR, range),
 		StreamColor::Hdr10 { range } => (PyroWaveColor::HDR10, range),
+		// The header has no HLG bit; the client knows it from the format it asked for.
+		StreamColor::Hlg { range } => (PyroWaveColor::HLG, range),
 		// Only YUV sources have other descriptions, and the compositor's frames are RGB.
 		StreamColor::Other(_) => (PyroWaveColor::SDR, ColorRange::Full),
 	};
@@ -313,5 +331,9 @@ mod tests {
 			range: ColorRange::Full,
 		});
 		assert!(!hdr.limited_range && hdr.pq_transfer && hdr.bt2020_matrix && hdr.bt2020_primaries);
+		let hlg = pyrowave_color(StreamColor::Hlg {
+			range: ColorRange::Limited,
+		});
+		assert!(hlg.limited_range && hlg.hlg_transfer && !hlg.pq_transfer && hlg.bt2020_matrix);
 	}
 }

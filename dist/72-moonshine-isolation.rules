@@ -15,14 +15,18 @@ ACTION=="remove", GOTO="moonshine_isolation_end"
 # `phys` of their HID device: the HID drivers leave `phys` empty on the input devices they make,
 # and some kernels' Switch Pro Controller driver names them itself. Older udev (255 and 259, on
 # Ubuntu) does not import the parent's HID_PHYS with IMPORT{parent}, so match its uevent file.
-SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{name}=="Moonshine * (sandbox)*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
-SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{uevent}=="*HID_PHYS=moonshine/*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
+SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{name}=="Moonshine * (sandbox)*", TAG-="uaccess", GROUP="moonshine", MODE="0660", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{uevent}=="*HID_PHYS=moonshine/*", TAG-="uaccess", GROUP="moonshine", MODE="0660", ENV{LIBINPUT_IGNORE_DEVICE}="1"
 
 # Devices that an application in the sandbox creates through Moonshine's uinput proxy, such as
 # Steam Input's virtual controllers, keyboard and mouse. The proxy sets their phys. libinput (the
 # desktop's compositor) must not use them either: they belong to the stream.
 SUBSYSTEM=="input", ATTRS{phys}=="moonshine/*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
 SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{phys}=="moonshine/*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
+
+# The input devices of a client's USB devices (`[usb]`): they belong to the stream too.
+SUBSYSTEM=="input", DEVPATH=="/devices/platform/vhci_hcd.*", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+SUBSYSTEM=="input", KERNEL=="event*|js*", DEVPATH=="/devices/platform/vhci_hcd.*", TAG-="uaccess", GROUP="moonshine", MODE="0660"
 
 # The pads' hidraw nodes, which SDL and Steam use. Their HID parent has the `phys` in its uevent.
 SUBSYSTEM=="hidraw", ATTRS{uevent}=="*HID_PHYS=moonshine/*", TAG-="uaccess", GROUP="moonshine", MODE="0660"

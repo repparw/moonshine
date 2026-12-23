@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Add `hide` to the `[sandbox]` table: files and folders that the applications must not see, such as Moonshine's private key.
 - Add `stop_timeout_secs` to the `[sandbox]` table: how long applications get to exit when a stream stops, before Moonshine kills them (5 seconds by default).
+- The sandbox's gamepads work when Moonshine gets no udev events, such as in a container with its own network: Moonshine now watches `/dev` with inotify instead.
+- Several Moonshine instances on one computer, such as in containers, no longer get each other's gamepads.
+- The desktop no longer uses the stream's gamepads, such as a DualSense's touchpad as a mouse. Install the new `72-moonshine-isolation.rules`.
+- When a client loses several frames in a short time, Moonshine spreads the packets of each frame, so a slow network port or adapter in front of the client can take them (#284). It stops when no more frames are lost. If frames get lost again after that, it stays on.
 - Add DualShock 4 virtual gamepads, and motion sensors on Switch Pro Controllers.
 - Motion controls for a pad of unknown type (#300): the `motion_profile` gamepad option selects the virtual pad for such a pad with a gyroscope (DualSense, DualShock 4, Switch Pro Controller, Steam Controller, or off). Xbox pads stay Xbox pads.
 - Forward the Xbox pad's trigger rumble to the client.
@@ -24,8 +28,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Applications that send a notification, such as Heroic, no longer wait for minutes in the sandbox when KDE Plasma is installed (#305).
+- Send a DualSense's haptics in blocks of 1 ms, not 5 ms: the pad's sound card has a clock of its own, and the control stream does not wait before the first block. A block of 5 ms was also too large for Moonlight's packets (900 bytes), as was the speaker's, which now has 2.5 ms, @Gunnm92 (#336)
+- Let Steam Input make its virtual controllers on kernels without CUSE, such as Unraid's: the sandbox gets the real `/dev/uinput`, @Gunnm92
+- Do not check the sleep inhibitor when `inhibit_sleep` is off, @Gunnm92
+- Give the sandbox the session bus of `DBUS_SESSION_BUS_ADDRESS` when it is not `$XDG_RUNTIME_DIR/bus`, @Gunnm92
+- Let Moonshine stop, or restart from the control panel, while a browser has the control panel open, @Gunnm92
+- Moonshine no longer crashes now and then when it stops.
+- A normal stop (Ctrl+C or SIGTERM) has exit code 0, so systemd no longer shows it as a failure.
+- Let Wine and Proton open a gamepad that connects while a game runs: its device is ready when its name appears in the sandbox, @porkloin (#329)
 - Send the DualSense's accelerometer in the right units.
 - Follow the client's touch-down and touch-up events on a gamepad touchpad, so a light touch is no longer lost.
+- Pass gamepads into nested containers, such as Steam's runtime, on kernels built without `CONFIG_PROC_CHILDREN`, such as Unraid's, @Gunnm92 (#325)
+- Open the ports of mDNS discovery, the control panel, the browser stream and the microphone with the Nix module's `openFirewall`, @SuperSandro2000 (#303)
 
 ## [v0.22.0] - 07-12-2026
 

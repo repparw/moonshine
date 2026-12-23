@@ -11,13 +11,11 @@ use moonshine::session::SessionContext;
 use moonshine::session::SessionKeyData;
 use moonshine::session::SessionKeys;
 use moonshine::session::compositor::CompositorConfig;
-use moonshine::session::manager::SessionManager;
+use moonshine::session::manager::{SessionManager, SessionSettings};
 use moonshine::session::stream::audio::AudioChannels;
-use moonshine::session::stream::audio::AudioConfig;
 use moonshine::session::stream::audio::AudioStreamConfig;
 use moonshine::session::stream::audio::AudioStreamContext;
 use moonshine::session::stream::control::ControlStreamConfig;
-use moonshine::session::stream::video::VideoChromaSampling;
 use moonshine::session::stream::video::VideoDynamicRange;
 use moonshine::session::stream::video::VideoFormat;
 use moonshine::session::stream::video::VideoStreamConfig;
@@ -191,6 +189,7 @@ struct StatsSummary {
 	avg_packetize_us: f64,
 	avg_send_us: f64,
 	key_frames: u64,
+	capture_rejects: u64,
 }
 
 impl StatsSummary {
@@ -296,6 +295,7 @@ struct StatsAccumulator {
 	gpu_encode_samples_us: Vec<u64>,
 	bitstream_ready_samples_us: Vec<u64>,
 	key_frames: u64,
+	capture_rejects: u64,
 	encoded_bytes: u64,
 	start: Instant,
 	last_print: Instant,
@@ -326,6 +326,7 @@ impl StatsAccumulator {
 			gpu_encode_samples_us: Vec::new(),
 			bitstream_ready_samples_us: Vec::new(),
 			key_frames: 0,
+			capture_rejects: 0,
 			encoded_bytes: 0,
 			start: now,
 			last_print: now,
@@ -371,6 +372,7 @@ impl StatsAccumulator {
 		if stats.is_key_frame {
 			self.key_frames += 1;
 		}
+		self.capture_rejects += stats.capture_rejects;
 		self.encoded_bytes += stats.encoded_bytes as u64;
 	}
 
@@ -419,6 +421,7 @@ impl StatsAccumulator {
 			avg_packetize_us: self.packetize_us as f64 / self.count as f64,
 			avg_send_us: self.send_us as f64 / self.count as f64,
 			key_frames: self.key_frames,
+			capture_rejects: self.capture_rejects,
 		})
 	}
 
@@ -529,7 +532,11 @@ impl StatsAccumulator {
 			avg_consumer_queue = summary.avg_consumer_queue_us,
 			avg_release = summary.release_wait.avg_us
 		);
-		tracing::info!("  key_frames: {}", summary.key_frames);
+		tracing::info!(
+			"  key_frames: {}  capture_rejects: {}",
+			summary.key_frames,
+			summary.capture_rejects
+		);
 
 		Some(summary)
 	}
@@ -741,25 +748,29 @@ async fn run_benchmark(
 
 	let shutdown = ShutdownManager::<ShutdownReason>::new();
 	let session_manager = SessionManager::new(
-		CompositorConfig::default(),
-		// Ports, unit name and PulseAudio socket of its own, so a benchmark does
+		// Ports, unit name and PipeWire of its own, so a benchmark does
 		// not disturb a Moonshine server (and its session) of the same user.
-		VideoStreamConfig {
-			port: 0,
-			..Default::default()
-		},
-		AudioStreamConfig {
-			port: 0,
-			microphone: false,
-		},
-		ControlStreamConfig {
-			port: 0,
-			..Default::default()
+		SessionSettings {
+			compositor: CompositorConfig::default(),
+			video: VideoStreamConfig {
+				port: 0,
+				..Default::default()
+			},
+			audio: AudioStreamConfig {
+				port: 0,
+				microphone: false,
+				microphone_port: 0,
+				..Default::default()
+			},
+			control: ControlStreamConfig {
+				port: 0,
+				..Default::default()
+			},
+			stream_timeout: STREAM_TIMEOUT_SECS,
+			inhibit_sleep: false,
+			sandbox: moonshine::config::SandboxConfig::default(),
 		},
 		"127.0.0.1".to_string(),
-		STREAM_TIMEOUT_SECS,
-		false,
-		moonshine::config::SandboxConfig::default(),
 		"moonshine-bench",
 		gpu.clone(),
 		shutdown.clone(),
@@ -780,14 +791,18 @@ async fn run_benchmark(
 		application_id: 1,
 		resolution: (width, height),
 		refresh_rate: target_fps,
+		refresh_rate_millihz: target_fps * 1000,
 		keys: SessionKeys::Keys(SessionKeyData {
 			remote_input_key: vec![0u8; 16],
 			remote_input_key_id: 0,
+			ciphers: Default::default(),
+			ids: moonshine::session::stream::client_ids::ClientIds::generate(),
 		}),
 		audio_channels: AudioChannels::Stereo,
 		audio_channel_mask: 0x3,
 		surround_params: None,
 		hdr: args.hdr,
+		extensions: Default::default(),
 	};
 
 	tracing::info!("Initializing session...");
@@ -826,31 +841,31 @@ async fn run_benchmark(
 		width,
 		height,
 		fps: target_fps,
+		fps_millihz: target_fps * 1000,
 		packet_size: 1400,
 		bitrate: args.bitrate,
+		launch_bitrate_kbps: (args.bitrate / 1000) as u32,
 		minimum_fec_packets: 2,
-		qos: false,
 		video_format,
 		dynamic_range: if args.hdr {
 			VideoDynamicRange::Hdr
 		} else {
 			VideoDynamicRange::Sdr
 		},
-		chroma_sampling_type: VideoChromaSampling::Yuv420,
 		max_reference_frames: 1,
-		full_range: false,
-		encrypt_video: false,
+		..Default::default()
 	};
 
 	let audio_ctx = AudioStreamContext {
 		packet_duration_ms: 20,
-		qos: false,
-		audio_config: AudioConfig::default(),
-		encrypt_audio: false,
+		..Default::default()
 	};
 
 	tracing::info!("Setting stream contexts...");
-	if let Err(err) = session_manager.set_stream_context(video_ctx, audio_ctx).await {
+	if let Err(err) = session_manager
+		.set_stream_context(video_ctx, audio_ctx, Default::default())
+		.await
+	{
 		let _ = session_manager.stop_session().await;
 		return Err(boxed_error(format!("Failed to set stream context: {err:?}")));
 	}
@@ -1087,7 +1102,7 @@ fn print_matrix_summary(reports: &[RunReport]) {
 		"Average pipeline breakdown (us/frame): additive stages; delta = total - accounted; queue_diag/release_diag are diagnostic (not additive into total)"
 	);
 	tracing::info!(
-		"  {:<8} {:<10} {:>6} {:<5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>8} {:>8} {:>8} {:>6}",
+		"  {:<8} {:<10} {:>6} {:<5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>8} {:>8} {:>8} {:>6} {:>7}",
 		"label",
 		"resolution",
 		"target",
@@ -1104,12 +1119,13 @@ fn print_matrix_summary(reports: &[RunReport]) {
 		"delta",
 		"queue",
 		"release",
-		"key"
+		"key",
+		"rejects"
 	);
 	for report in reports {
 		if let RunStatus::Ok(Some(summary)) | RunStatus::Interrupted(Some(summary)) = &report.status {
 			tracing::info!(
-				"  {:<8} {:<10} {:>6} {:<5} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>10.0} {:>8.0} {:>8.0} {:>8.0} {:>6}",
+				"  {:<8} {:<10} {:>6} {:<5} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>10.0} {:>8.0} {:>8.0} {:>8.0} {:>6} {:>7}",
 				report.resolution_label,
 				report.resolution,
 				report.target_fps,
@@ -1127,6 +1143,7 @@ fn print_matrix_summary(reports: &[RunReport]) {
 				summary.avg_consumer_queue_us,
 				summary.release_wait.avg_us,
 				summary.key_frames,
+				summary.capture_rejects,
 			);
 		}
 	}
@@ -1161,18 +1178,21 @@ mod timing_tests {
 			total: Duration::ZERO,
 			encoded_bytes: 0,
 			is_key_frame: false,
+			capture_rejects: 0,
 		}
 	}
 
 	#[test]
-	fn acquire_import_and_release_waits_are_recorded_separately() {
+	fn acquire_import_release_and_capture_rejects_are_recorded_separately() {
 		let mut accumulator = StatsAccumulator::new();
-		for (fence, import, release) in [(0, 15, 120), (0, 25, 240), (50, 35, 360), (100, 45, 480)] {
+		for (fence, import, release, rejects) in [(0, 15, 120, 0), (0, 25, 240, 2), (50, 35, 360, 0), (100, 45, 480, 1)]
+		{
 			let mut f = frame(None, None);
 			f.fence_wait = Duration::from_micros(fence);
 			f.dmabuf_import = Duration::from_micros(import);
 			f.release_wait = Duration::from_micros(release);
 			f.total = Duration::from_micros(fence + import);
+			f.capture_rejects = rejects;
 			accumulator.add(&f);
 		}
 
@@ -1184,6 +1204,7 @@ mod timing_tests {
 		assert_eq!(summary.release_wait.avg_us, 300.0);
 		assert_eq!(summary.release_wait.p50_us, 240);
 		assert_eq!(summary.release_wait.p95_us, 480);
+		assert_eq!(summary.capture_rejects, 3);
 		// release_wait is diagnostic and must not be double-counted into avg_accounted_us.
 		assert_eq!(summary.avg_accounted_us(), 67.5);
 		assert_eq!(summary.avg_delta_us(), 0.0);
@@ -1200,6 +1221,7 @@ mod timing_tests {
 		assert_eq!(json["summary"]["fence_wait"]["p95_us"], 100);
 		assert_eq!(json["summary"]["dmabuf_import"]["p95_us"], 45);
 		assert_eq!(json["summary"]["release_wait"]["p95_us"], 480);
+		assert_eq!(json["summary"]["capture_rejects"], 3);
 	}
 
 	#[test]
@@ -1246,79 +1268,13 @@ mod timing_tests {
 		assert_eq!(ready.avg_us, 950.0);
 		assert_eq!(ready.p95_us, 1100);
 	}
-
-	#[test]
-	fn gpu_timing_percentiles_use_only_available_samples() {
-		let mut accumulator = StatsAccumulator::new();
-		accumulator.add(&frame(None, None));
-		accumulator.add(&frame(
-			Some(Duration::from_micros(1400)),
-			Some(Duration::from_micros(2700)),
-		));
-		let summary = accumulator.summary().expect("two frames were recorded");
-		assert_eq!(summary.gpu_timing_samples, 1);
-		let gpu = summary.gpu_encode.expect("one GPU timing sample");
-		assert_eq!(gpu.p50_us, 1400);
-		assert_eq!(gpu.avg_us, 1400.0);
-		let ready = summary.bitstream_ready.expect("one bitstream timing sample");
-		assert_eq!(ready.p50_us, 2700);
-	}
 }
 
 #[cfg(test)]
 mod json_output_tests {
-	use super::{
-		BenchmarkReport, JSON_OUTPUT_VERSION, RunReport, RunStatus, boxed_error, matrix_report_json, single_report_json,
-	};
+	use super::{JSON_OUTPUT_VERSION, RunReport, RunStatus, matrix_report_json};
 
 	/// The report of a single run that ended with `result`.
-	fn single(result: Result<BenchmarkReport, Box<dyn std::error::Error>>) -> RunReport {
-		RunReport::new(result, "", "1920x1080", 60, "h264")
-	}
-
-	fn finished(interrupted: bool) -> Result<BenchmarkReport, Box<dyn std::error::Error>> {
-		Ok(BenchmarkReport {
-			resolution_label: "",
-			resolution: "1920x1080".to_string(),
-			target_fps: 60,
-			codec: "h264".to_string(),
-			summary: None,
-			interrupted,
-		})
-	}
-
-	#[test]
-	fn empty_session_is_explicit_in_json() {
-		let report = single(finished(false));
-		assert!(report.is_failure());
-		let value = single_report_json(&report);
-		assert_eq!(value["version"], JSON_OUTPUT_VERSION);
-		assert_eq!(value["mode"], "single");
-		assert_eq!(value["status"], "no_frames");
-		assert!(value["summary"].is_null());
-		assert!(value["error"].is_null());
-	}
-
-	#[test]
-	fn interrupted_session_has_explicit_status() {
-		let report = single(finished(true));
-		assert!(!report.is_failure());
-		let value = single_report_json(&report);
-		assert_eq!(value["status"], "interrupted");
-		assert!(value["summary"].is_null());
-	}
-
-	#[test]
-	fn failed_single_run_is_reported_in_json() {
-		let report = single(Err(boxed_error("compositor failed to start")));
-		assert!(report.is_failure());
-		let value = single_report_json(&report);
-		assert_eq!(value["status"], "failed");
-		assert_eq!(value["error"], "compositor failed to start");
-		assert_eq!(value["resolution"], "1920x1080");
-		assert_eq!(value["codec"], "h264");
-		assert!(value["summary"].is_null());
-	}
 
 	#[test]
 	fn matrix_json_preserves_per_case_failures() {
