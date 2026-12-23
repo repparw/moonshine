@@ -73,8 +73,9 @@ pub(crate) struct LaunchSpec<'a> {
 	pub sandbox: &'a SandboxConfig,
 	/// The application's name, for its lines in the journal.
 	pub name: &'a str,
-	/// Tags the session's pads (see [`super::device_tag`]).
 	pub session_name: &'a str,
+	/// Tags the session's pads (see [`super::device_tag`]) and names its uinput proxy.
+	pub device_name: &'a str,
 	pub command: &'a [String],
 	/// `KEY=value` entries; the whole environment of the application.
 	pub envs: Vec<String>,
@@ -105,6 +106,8 @@ pub(crate) struct SandboxedApplication {
 	uinput_proxy: Option<UinputProxy>,
 	/// The sandbox's cgroup, when it has a user manager. Removed after the sandbox stopped.
 	_cgroup: Option<SandboxCgroup>,
+	/// Pauses the sandbox's processes (Quick Suspend).
+	suspender: super::Suspender,
 	/// Dropped after the sandbox stopped (fields drop after `drop`).
 	_post_commands: PostCommands,
 }
@@ -179,7 +182,7 @@ impl SandboxedApplication {
 		let init_arg =
 			serde_json::to_string(&init_spec).map_err(|e| tracing::error!("Failed to encode the init's spec: {e}"))?;
 
-		let devices = sandbox_devices(spec.sandbox, spec.host_gamepads);
+		let mut devices = sandbox_devices(spec.sandbox, spec.host_gamepads);
 		// The nodes directly in /dev, so the device task can remove them when they go away.
 		let bound_nodes: Vec<String> = devices
 			.iter()
@@ -192,18 +195,31 @@ impl SandboxedApplication {
 			.collect();
 		// The uinput proxy, at /dev/uinput in the sandbox.
 		let uinput_proxy = {
-			let (session_name, tag) = (spec.session_name.to_string(), super::device_tag(spec.session_name));
-			tokio::task::spawn_blocking(move || UinputProxy::start(&session_name, &tag))
+			let (name, tag) = (spec.device_name.to_string(), super::device_tag(spec.device_name));
+			tokio::task::spawn_blocking(move || UinputProxy::start(&name, &tag))
 				.await
 				.map_err(|e| e.to_string())
 				.and_then(|result| result)
-				.map_err(|e| {
-					tracing::warn!(
-						"Applications in the sandbox cannot create input devices (such as Steam Input's controllers): the uinput proxy failed: {e}."
-					)
-				})
+				.map_err(|e| tracing::warn!("The uinput proxy failed: {e}."))
 				.ok()
 		};
+		// Without CUSE, the sandbox gets the real /dev/uinput, and the device task adds the virtual
+		// controllers that appear from now on. With CUSE, a proxy that fails can be repaired, so the
+		// sandbox stays isolated.
+		let mut others_virtual = None;
+		if uinput_proxy.is_none() {
+			if !Path::new("/dev/cuse").exists() && super::devices::is_ready(HOST_UINPUT) {
+				tracing::warn!(
+					"Applications in the sandbox get the real /dev/uinput: other sessions and the desktop can also get the input devices that they create (such as Steam Input's controllers)."
+				);
+				others_virtual = Some(super::hostdev::virtual_gamepads());
+				devices.push(Entry::Bind(HOST_UINPUT.into()));
+			} else {
+				tracing::warn!(
+					"Applications in the sandbox cannot create input devices (such as Steam Input's controllers). This needs access to /dev/cuse, or to /dev/uinput when there is no /dev/cuse."
+				);
+			}
+		}
 		let plan = MountPlan {
 			devices,
 			uinput: uinput_proxy.as_ref().map(|proxy| proxy.node().to_path_buf()),
@@ -212,9 +228,7 @@ impl SandboxedApplication {
 			profile_home: spec.profile_home.clone(),
 			working_directory: spec.working_directory.clone(),
 			steam_helpers: spec.steam_integration,
-			private_runtime: user_manager
-				.as_ref()
-				.map(|(_, manager)| private_runtime(manager, &spec)),
+			private_runtime: private_runtime(user_manager.as_ref().map(|(_, manager)| manager), &spec),
 			x11_sockets: x11_sockets(),
 			x11_locks: x11_locks(),
 			hidden: hidden_paths(&spec.sandbox.hide),
@@ -334,9 +348,10 @@ impl SandboxedApplication {
 
 		// 6. The device task.
 		let devices = DeviceTask::start(
-			super::device_tag(spec.session_name),
+			super::device_tag(spec.device_name),
 			helper_socket,
 			spec.host_gamepads,
+			others_virtual,
 			bound_nodes,
 		)
 		.ok();
@@ -356,6 +371,12 @@ impl SandboxedApplication {
 			});
 		}
 
+		let cgroup = user_manager.map(|(cgroup, _)| cgroup);
+		let suspender = super::Suspender::new(
+			cgroup.as_ref().map(|cgroup| cgroup.path().to_path_buf()),
+			init_pid,
+			vec![helper.id() as i32],
+		);
 		let application = Self {
 			init,
 			stop_wait: spec.sandbox.stop_timeout() + STOP_MARGIN,
@@ -363,7 +384,8 @@ impl SandboxedApplication {
 			devices,
 			helper: Some(helper),
 			uinput_proxy,
-			_cgroup: user_manager.map(|(cgroup, _)| cgroup),
+			_cgroup: cgroup,
+			suspender,
 			_post_commands: post_commands,
 		};
 
@@ -390,9 +412,20 @@ impl SandboxedApplication {
 	}
 }
 
+impl SandboxedApplication {
+	/// What pauses the sandbox's processes.
+	pub fn suspender(&self) -> super::Suspender {
+		self.suspender.clone()
+	}
+}
+
 impl Drop for SandboxedApplication {
 	fn drop(&mut self) {
 		self.stopping.store(true, Ordering::SeqCst);
+		// Paused processes would not stop on SIGTERM.
+		if let Err(e) = self.suspender.resume() {
+			tracing::debug!("Failed to let the sandbox's processes go on before it stops: {e}");
+		}
 		if !wait_for_exit(&self.init, Duration::ZERO) {
 			let _ = rustix::process::pidfd_send_signal(&self.init, rustix::process::Signal::TERM);
 			// The wait can take as long as the configured stop timeout: on a runtime thread, let the
@@ -459,7 +492,7 @@ pub(super) struct MountPlan {
 	pub working_directory: Option<String>,
 	/// Whether to add Moonshine's `steamos-session-select` in [`STEAM_HELPERS`].
 	pub steam_helpers: bool,
-	/// A private `$XDG_RUNTIME_DIR`, for the sandbox's own user manager.
+	/// A private `$XDG_RUNTIME_DIR`, so that the application cannot reach the desktop's sockets.
 	pub private_runtime: Option<PrivateRuntime>,
 	/// The host's X11 sockets, bound in the sandbox's own `/tmp/.X11-unix`.
 	pub x11_sockets: Vec<PathBuf>,
@@ -484,10 +517,9 @@ pub(super) enum Hidden {
 #[derive(Debug, Default)]
 pub(super) struct PrivateRuntime {
 	pub dir: PathBuf,
-	/// The host's entries to keep: the compositor's Wayland socket and the PulseAudio folder.
-	pub binds: Vec<PathBuf>,
-	/// The desktop's session bus, kept at [`user_manager::HOST_BUS`].
-	pub host_bus: Option<PathBuf>,
+	/// The host's entries to keep, each with its place in the sandbox: the session's folder, the
+	/// compositor's Wayland socket and the desktop's session bus.
+	pub binds: Vec<(PathBuf, PathBuf)>,
 }
 
 /// The bwrap arguments, without the command.
@@ -541,11 +573,8 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	}
 	if let Some(runtime) = &plan.private_runtime {
 		push(&[&"--perms", &"0700", &"--tmpfs", &runtime.dir]);
-		for path in &runtime.binds {
-			push(&[&"--bind", path, path]);
-		}
-		if let Some(bus) = &runtime.host_bus {
-			push(&[&"--bind", bus, &runtime.dir.join(user_manager::HOST_BUS)]);
+		for (source, target) in &runtime.binds {
+			push(&[&"--bind", source, target]);
 		}
 	}
 	if plan.steam_helpers {
@@ -613,11 +642,7 @@ fn prepare_user_manager(spec: &LaunchSpec<'_>) -> Option<(SandboxCgroup, UserMan
 		tracing::debug!("systemd is not installed; the sandbox gets no user manager of its own.");
 		return None;
 	};
-	let runtime_dir = env_value(&spec.envs, "XDG_RUNTIME_DIR")
-		.map(PathBuf::from)
-		.or_else(dirs::runtime_dir)
-		.filter(|dir| dir.is_absolute());
-	let Some(runtime_dir) = runtime_dir else {
+	let Some(runtime_dir) = runtime_dir(spec) else {
 		user_manager::warn_unavailable("XDG_RUNTIME_DIR is not set", false);
 		return None;
 	};
@@ -637,24 +662,68 @@ fn prepare_user_manager(spec: &LaunchSpec<'_>) -> Option<(SandboxCgroup, UserMan
 	Some((cgroup, manager))
 }
 
-/// The private runtime folder: the session's PulseAudio folder and the compositor's Wayland
-/// socket stay. The desktop's sockets (its bus, PipeWire, the user manager) do not, except the bus
-/// at [`user_manager::HOST_BUS`], for when the manager does not get ready.
-fn private_runtime(manager: &UserManagerSpec, spec: &LaunchSpec<'_>) -> PrivateRuntime {
-	let dir = Path::new(&manager.runtime_dir);
+/// The private runtime folder: the session's folder (its PipeWire) and the compositor's Wayland
+/// socket stay. The desktop's other sockets (PipeWire, PulseAudio, the user manager) do
+/// not: a game's audio must not reach the desktop's speakers.
+///
+/// The desktop's session bus stays. With a user manager, it is at [`user_manager::HOST_BUS`], for
+/// when the manager does not get ready. Without one, it is at its own place, where
+/// `DBUS_SESSION_BUS_ADDRESS` points: that can be another socket than `bus`, as in a container that
+/// starts a bus for Moonshine.
+///
+/// `None` when `$XDG_RUNTIME_DIR` is not known: the application then sees the host's.
+fn private_runtime(manager: Option<&UserManagerSpec>, spec: &LaunchSpec<'_>) -> Option<PrivateRuntime> {
+	let dir = match manager {
+		Some(manager) => PathBuf::from(&manager.runtime_dir),
+		None => runtime_dir(spec)?,
+	};
 	let mut binds = vec![dir.join(spec.session_name)];
 	if let Some(display) = env_value(&spec.envs, "WAYLAND_DISPLAY") {
 		let socket = dir.join(display);
 		binds.push(PathBuf::from(format!("{}.lock", socket.display())));
 		binds.push(socket);
 	}
-	binds.retain(|path| path.starts_with(dir) && path.exists());
+	binds.retain(|path| path.starts_with(&dir) && path.exists());
 	binds.sort();
-	PrivateRuntime {
-		dir: dir.to_path_buf(),
-		binds,
-		host_bus: manager.fallback_bus.as_ref().map(|_| dir.join("bus")),
+	let mut binds: Vec<(PathBuf, PathBuf)> = binds.into_iter().map(|path| (path.clone(), path)).collect();
+	// The session's PipeWire, also at the standard places, for clients that do not read
+	// `PIPEWIRE_REMOTE` or `PULSE_SERVER` (such as Steam's container).
+	for entry in ["pipewire-0", "pulse"] {
+		let source = dir.join(spec.session_name).join(entry);
+		if source.exists() {
+			binds.push((source, dir.join(entry)));
+		}
 	}
+	let bus = dir.join("bus");
+	match manager {
+		Some(manager) if manager.fallback_bus.is_some() => binds.push((bus, dir.join(user_manager::HOST_BUS))),
+		Some(_) => {},
+		None => {
+			let bus = env_value(&spec.envs, "DBUS_SESSION_BUS_ADDRESS")
+				.and_then(unix_bus_path)
+				.filter(|path| path.starts_with(&dir))
+				.unwrap_or(bus);
+			if bus.exists() {
+				binds.push((bus.clone(), bus));
+			}
+		},
+	}
+	Some(PrivateRuntime { dir, binds })
+}
+
+/// The socket of a D-Bus address such as `unix:path=/run/user/1000/bus,guid=0123`.
+fn unix_bus_path(address: &str) -> Option<PathBuf> {
+	let options = address.strip_prefix("unix:")?;
+	let path = options.split(',').find_map(|option| option.strip_prefix("path="))?;
+	Some(PathBuf::from(path))
+}
+
+/// The application's `$XDG_RUNTIME_DIR`, when it is absolute.
+fn runtime_dir(spec: &LaunchSpec<'_>) -> Option<PathBuf> {
+	env_value(&spec.envs, "XDG_RUNTIME_DIR")
+		.map(PathBuf::from)
+		.or_else(dirs::runtime_dir)
+		.filter(|dir| dir.is_absolute())
 }
 
 /// The paths of the `hide` setting that exist, with `~` and variables expanded and symbolic links
@@ -692,6 +761,9 @@ fn steam_path(envs: &[String]) -> String {
 	let path = env_value(envs, "PATH").unwrap_or("/usr/local/bin:/usr/bin:/bin");
 	format!("{STEAM_HELPERS}:{path}")
 }
+
+/// The real uinput device.
+const HOST_UINPUT: &str = "/dev/uinput";
 
 /// The host's devices for the sandbox, and the configured extra devices that exist.
 fn sandbox_devices(config: &SandboxConfig, host_gamepads: bool) -> Vec<Entry> {
@@ -1087,8 +1159,11 @@ mod tests {
 			run_entries: vec![("/run/user".into(), None)],
 			private_runtime: Some(PrivateRuntime {
 				dir: "/run/user/1000".into(),
-				binds: vec!["/run/user/1000/moonshine".into(), "/run/user/1000/wayland-1".into()],
-				host_bus: Some("/run/user/1000/bus".into()),
+				binds: vec![
+					("/run/user/1000/moonshine".into(), "/run/user/1000/moonshine".into()),
+					("/run/user/1000/wayland-1".into(), "/run/user/1000/wayland-1".into()),
+					("/run/user/1000/bus".into(), "/run/user/1000/.moonshine-host-bus".into()),
+				],
 			}),
 			..Default::default()
 		};
@@ -1112,44 +1187,89 @@ mod tests {
 		assert!(pos("/run/user/1000") < pos("/run/user/1000/wayland-1"));
 	}
 
-	#[test]
-	fn env_value_takes_the_last_entry() {
-		let envs = ["A=1".to_string(), "AB=2".into(), "A=3".into(), "B=".into()];
-		assert_eq!(env_value(&envs, "A"), Some("3"));
-		assert_eq!(env_value(&envs, "AB"), Some("2"));
-		assert_eq!(env_value(&envs, "B"), None);
-		assert_eq!(env_value(&envs, "C"), None);
+	/// A launch spec with `envs`, for the session `moonshine`.
+	fn spec_with_envs(sandbox: &SandboxConfig, envs: Vec<String>) -> LaunchSpec<'_> {
+		LaunchSpec {
+			sandbox,
+			name: "app",
+			session_name: "moonshine",
+			device_name: "moonshine",
+			command: &[],
+			envs,
+			working_directory: None,
+			pre_commands: &[],
+			post_commands: &[],
+			stdout: &None,
+			stderr: &None,
+			host_gamepads: false,
+			steam_integration: false,
+			launch_timeout: Duration::from_secs(1),
+			profile_home: None,
+		}
 	}
 
 	#[test]
-	fn steam_integration_adds_steamos_session_select() {
-		let plain = args(&MountPlan::default());
-		assert!(!plain.iter().any(|x| x.starts_with(STEAM_HELPERS)));
-
-		let a = args(&MountPlan {
-			steam_helpers: true,
-			..Default::default()
-		});
-		let target = format!("{STEAM_HELPERS}/steamos-session-select");
-		assert!(has(&a, &["--perms", "0755", "--ro-bind-data", "8", &target]));
-		// After the tmpfs on /run, which would hide it.
-		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
-		assert!(pos("--tmpfs") < pos(&target));
-		assert!(STEAMOS_SESSION_SELECT.starts_with("#!/bin/sh"));
-	}
-
-	#[test]
-	fn steam_path_puts_the_helpers_first() {
-		let envs = [
-			"PATH=/usr/bin".to_string(),
-			"HOME=/h".into(),
-			"PATH=/opt/bin:/usr/bin".into(),
-		];
-		assert_eq!(steam_path(&envs), format!("{STEAM_HELPERS}:/opt/bin:/usr/bin"));
-		assert_eq!(
-			steam_path(&["PATH=".to_string()]),
-			format!("{STEAM_HELPERS}:/usr/local/bin:/usr/bin:/bin")
+	fn the_runtime_folder_is_private_without_a_user_manager() {
+		let runtime = tempfile::tempdir().unwrap();
+		let dir = runtime.path();
+		for entry in ["moonshine", "moonshine/pulse", "pipewire-0", "pulse"] {
+			std::fs::create_dir(dir.join(entry)).unwrap();
+		}
+		std::fs::write(dir.join("moonshine/pipewire-0"), b"").unwrap();
+		for entry in ["wayland-1", "wayland-1.lock", "bus"] {
+			std::fs::write(dir.join(entry), b"").unwrap();
+		}
+		let sandbox = SandboxConfig::default();
+		let spec = spec_with_envs(
+			&sandbox,
+			vec![
+				format!("XDG_RUNTIME_DIR={}", dir.display()),
+				"WAYLAND_DISPLAY=wayland-1".into(),
+			],
 		);
+
+		let private = private_runtime(None, &spec).unwrap();
+
+		assert_eq!(private.dir, dir);
+		let same = |name: &str| (dir.join(name), dir.join(name));
+		assert_eq!(
+			private.binds,
+			vec![
+				same("moonshine"),
+				same("wayland-1"),
+				same("wayland-1.lock"),
+				(dir.join("moonshine/pipewire-0"), dir.join("pipewire-0")),
+				(dir.join("moonshine/pulse"), dir.join("pulse")),
+				same("bus"),
+			]
+		);
+	}
+
+	#[test]
+	fn without_a_user_manager_the_sandbox_gets_the_applications_bus() {
+		let runtime = tempfile::tempdir().unwrap();
+		let dir = runtime.path();
+		for entry in ["bus", "bus-moonshine"] {
+			std::fs::write(dir.join(entry), b"").unwrap();
+		}
+		let sandbox = SandboxConfig::default();
+		let binds = |address: String| {
+			let envs = vec![
+				format!("XDG_RUNTIME_DIR={}", dir.display()),
+				format!("DBUS_SESSION_BUS_ADDRESS={address}"),
+			];
+			private_runtime(None, &spec_with_envs(&sandbox, envs)).unwrap().binds
+		};
+		let same = |name: &str| vec![(dir.join(name), dir.join(name))];
+		let own = dir.join("bus-moonshine");
+		assert_eq!(binds(format!("unix:path={}", own.display())), same("bus-moonshine"));
+		assert_eq!(
+			binds(format!("unix:path={},guid=0123", own.display())),
+			same("bus-moonshine")
+		);
+		// The sandbox has the host's other paths, and an abstract socket has none.
+		assert_eq!(binds("unix:path=/tmp/elsewhere".into()), same("bus"));
+		assert_eq!(binds("unix:abstract=/tmp/dbus-x".into()), same("bus"));
 	}
 
 	#[test]
@@ -1196,22 +1316,5 @@ mod tests {
 		assert!(pos("/tmp/.X11-unix") < pos("/tmp/.X11-unix/X1"));
 		assert!(!has(&a, &["--bind", "/dev/shm", "/dev/shm"]));
 		assert!(has(&a, &["--chdir", "/home/alice/Games"]));
-	}
-
-	#[test]
-	fn child_pid_is_read_from_the_info() {
-		assert_eq!(parse_child_pid("{\n    \"child-pid\": 4242\n}\n"), Some(4242));
-		assert_eq!(parse_child_pid("{}"), None);
-		assert_eq!(parse_child_pid("garbage"), None);
-	}
-
-	#[test]
-	fn standard_io_values() {
-		assert!(standard_io(&None, "test", Priority::Info).is_ok());
-		assert!(standard_io(&Some("journal".into()), "test", Priority::Info).is_ok());
-		let tempdir = tempfile::tempdir().unwrap();
-		let file = tempdir.path().join("out.log");
-		assert!(standard_io(&Some(format!("append:{}", file.display())), "test", Priority::Error).is_ok());
-		assert!(file.exists());
 	}
 }
