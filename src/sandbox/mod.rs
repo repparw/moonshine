@@ -32,7 +32,6 @@ mod suspend;
 mod uinput_proxy;
 mod user_manager;
 
-pub(crate) use devices::announce as announce_nodes;
 pub(crate) use launcher::{LaunchSpec, SandboxedApplication};
 pub(crate) use suspend::Suspender;
 
@@ -193,10 +192,17 @@ pub(crate) fn host_steam_client_running() -> bool {
 	})
 }
 
+/// A name for the devices of one session. The kernel shows every device to all containers, so a
+/// Moonshine in another container must not take them for its own.
+pub(crate) fn unique_device_name(session_name: &str) -> String {
+	let id = uuid::Uuid::new_v4().simple().to_string();
+	format!("{session_name}-{}", &id[..8])
+}
+
 /// The pads of a session are tagged with this `phys` prefix, so the udev rule and the device task
 /// can recognize them.
-pub(crate) fn device_tag(session_name: &str) -> String {
-	format!("moonshine/{session_name}/")
+pub(crate) fn device_tag(device_name: &str) -> String {
+	format!("moonshine/{device_name}/")
 }
 
 /// Run `command` in a sandbox for the session `session_name` (no compositor, the caller's
@@ -219,6 +225,7 @@ pub async fn run_test_sandbox(
 			sandbox: &config,
 			name: session_name,
 			session_name,
+			device_name: session_name,
 			command,
 			envs: std::env::vars().map(|(key, value)| format!("{key}={value}")).collect(),
 			working_directory: None,
@@ -289,8 +296,6 @@ impl TestGamepad {
 			let _ = sender.send(format!("{f:?}"));
 		})
 		.map_err(|e| e.to_string())?;
-		let nodes = pad.nodes_waiter();
-		std::thread::spawn(move || announce_nodes(&tag, &nodes()));
 		Ok(Self { pad, feedback })
 	}
 
@@ -320,7 +325,7 @@ impl TestGamepad {
 
 	/// The pad's nodes, once the driver made them (waits for up to a few seconds).
 	pub fn nodes(&self) -> Vec<String> {
-		self.pad.nodes_waiter()()
+		self.pad.nodes()
 	}
 
 	/// The feedback (rumble, LED, trigger effects) that programs sent since the last call.

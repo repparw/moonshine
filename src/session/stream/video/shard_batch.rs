@@ -13,12 +13,17 @@ pub(crate) struct ShardBatch {
 
 #[allow(dead_code)]
 impl ShardBatch {
-	/// Create an empty batch (no allocation).
-	pub fn empty() -> Self {
+	/// Allocate zeroed slots for all data and parity shards in a frame.
+	pub fn new(shard_count: usize, shard_size: usize) -> Self {
 		Self {
-			data: Vec::new(),
-			shard_size: 0,
+			data: vec![0; shard_count * shard_size],
+			shard_size,
 		}
+	}
+
+	#[cfg(test)]
+	pub fn empty() -> Self {
+		Self::new(0, 0)
 	}
 
 	/// Raw contiguous buffer for GSO sends.
@@ -36,33 +41,62 @@ impl ShardBatch {
 		self.data.len().checked_div(self.shard_size).unwrap_or(0)
 	}
 
-	/// Append all shards from `other` into this batch.
-	///
-	/// Both batches must have the same shard_size (or `self` must be empty).
-	/// An empty `self` takes over `other`'s buffer, so single-block frames aren't copied.
-	pub fn extend(&mut self, mut other: ShardBatch) {
-		if self.shard_size == 0 {
-			*self = other;
-			return;
+	/// Borrow one FEC block, including its parity slots, with block-local indices.
+	pub fn block_mut(&mut self, offset: usize, count: usize, prefix_size: usize) -> ShardBuf<'_> {
+		let stride = self.shard_size;
+		ShardBuf {
+			data: &mut self.data[offset * stride..(offset + count) * stride],
+			stride,
+			prefix_size,
 		}
-		debug_assert_eq!(self.shard_size, other.shard_size);
-		self.data.append(&mut other.data);
 	}
 }
 
 /// A mutable view of equal-sized shards backed by a contiguous buffer.
 ///
 /// Used during packetization to build data shards and run FEC encoding.
-/// Can be reused across blocks and frames via [`ShardBuf::prepare`] to avoid
-/// per-block heap allocations and minor page faults, or converted into a
-/// [`ShardBatch`] when done.
 ///
 /// Each shard slot in the buffer has the layout:
 ///   `[prefix (prefix_size bytes)] [data (data_size bytes)]`
 ///
 /// The prefix region is reserved for per-shard metadata (e.g. encryption
 /// headers) and is **not** included in FEC encoding.
-pub(crate) struct ShardBuf {
+pub(crate) struct ShardBuf<'a> {
+	data: &'a mut [u8],
+	/// Total bytes per shard slot (prefix_size + data_size).
+	stride: usize,
+	/// Bytes reserved before each shard for per-shard metadata.
+	prefix_size: usize,
+}
+
+impl ShardBuf<'_> {
+	/// Returns a mutable reference to the data portion of the shard at the
+	/// given index (excludes prefix).
+	pub fn shard_mut(&mut self, index: usize) -> &mut [u8] {
+		let start = index * self.stride;
+		&mut self.data[start + self.prefix_size..start + self.stride]
+	}
+
+	/// Returns a mutable reference to the prefix portion of the shard.
+	pub fn prefix_mut(&mut self, index: usize) -> &mut [u8] {
+		let start = index * self.stride;
+		&mut self.data[start..start + self.prefix_size]
+	}
+
+	/// FEC covers the shard data only, excluding any encryption prefix.
+	pub fn as_fec_slices(&mut self) -> Vec<&mut [u8]> {
+		self.data
+			.chunks_exact_mut(self.stride)
+			.map(|slot| &mut slot[self.prefix_size..])
+			.collect()
+	}
+}
+
+/// A reusable owned buffer of equal-sized shards for block-streaming packetization.
+///
+/// Reused across blocks and frames via [`PooledShardBuf::prepare`] to avoid
+/// per-block heap allocations and minor page faults.
+pub(crate) struct PooledShardBuf {
 	data: Vec<u8>,
 	/// Total bytes per shard slot (prefix_size + data_size).
 	stride: usize,
@@ -73,7 +107,7 @@ pub(crate) struct ShardBuf {
 	shard_count: usize,
 }
 
-impl ShardBuf {
+impl PooledShardBuf {
 	/// Create an empty reusable buffer without allocating.
 	pub fn empty() -> Self {
 		Self {
@@ -82,20 +116,6 @@ impl ShardBuf {
 			prefix_size: 0,
 			data_size: 0,
 			shard_count: 0,
-		}
-	}
-
-	/// Allocate a zeroed buffer for `shard_count` shards of `data_size` bytes
-	/// each, with `prefix_size` bytes reserved before each shard.
-	#[allow(dead_code)]
-	pub fn new(shard_count: usize, data_size: usize, prefix_size: usize) -> Self {
-		let stride = prefix_size + data_size;
-		Self {
-			data: vec![0u8; shard_count * stride],
-			stride,
-			prefix_size,
-			data_size,
-			shard_count,
 		}
 	}
 
@@ -138,11 +158,14 @@ impl ShardBuf {
 		&mut self.data[start..start + self.data_size]
 	}
 
-	/// Returns a mutable reference to the prefix portion of the shard.
-	pub fn prefix_mut(&mut self, index: usize) -> &mut [u8] {
-		debug_assert!(index < self.shard_count);
-		let start = index * self.stride;
-		&mut self.data[start..start + self.prefix_size]
+	/// Borrow the active shards as a [`ShardBuf`] view.
+	pub fn as_buf_mut(&mut self) -> ShardBuf<'_> {
+		let end = self.shard_count * self.stride;
+		ShardBuf {
+			data: &mut self.data[..end],
+			stride: self.stride,
+			prefix_size: self.prefix_size,
+		}
 	}
 
 	/// Returns the contiguous wire bytes (prefix + data) for shards in `range`.
@@ -151,27 +174,6 @@ impl ShardBuf {
 		let start = range.start * self.stride;
 		let end = range.end * self.stride;
 		&self.data[start..end]
-	}
-
-	/// Provide mutable shard slices for FEC encoding.
-	///
-	/// Returns a `Vec` of `ShardSlice` wrappers that implement
-	/// `AsRef<[u8]> + AsMut<[u8]>`, suitable for fec-rs.
-	///
-	/// Only the data portion of each shard is included; the prefix is excluded.
-	#[allow(dead_code)]
-	pub fn as_fec_slices(&mut self) -> Vec<ShardSlice<'_>> {
-		// This is safe because each ShardSlice references a non-overlapping region.
-		let ptr = self.data.as_mut_ptr();
-		let stride = self.stride;
-		let prefix_size = self.prefix_size;
-		let data_size = self.data_size;
-		(0..self.shard_count)
-			.map(|i| {
-				let slice = unsafe { std::slice::from_raw_parts_mut(ptr.add(i * stride + prefix_size), data_size) };
-				ShardSlice(slice)
-			})
-			.collect()
 	}
 
 	/// Populate a reusable `scratch` vector with mutable shard slices for FEC
@@ -216,22 +218,9 @@ impl ShardBuf {
 			unsafe { std::mem::transmute::<&mut [ShardSlice<'static>], &mut [ShardSlice<'_>]>(guard.0.as_mut_slice()) };
 		f(slices)
 	}
-
-	/// Convert into a ShardBatch for sending over the channel.
-	///
-	/// The batch shard size equals the full stride (prefix + data) so that
-	/// both regions are transmitted in a single UDP send.
-	#[allow(dead_code)]
-	pub fn into_batch(mut self) -> ShardBatch {
-		self.data.truncate(self.shard_count * self.stride);
-		ShardBatch {
-			data: self.data,
-			shard_size: self.stride,
-		}
-	}
 }
 
-/// A mutable reference to one shard within a `ShardBuf`.
+/// A mutable reference to one shard within a `PooledShardBuf`.
 ///
 /// Implements `AsRef<[u8]> + AsMut<[u8]>` so it can be used with
 /// fec-rs's `encode()` method.

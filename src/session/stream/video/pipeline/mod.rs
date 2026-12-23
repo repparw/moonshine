@@ -426,7 +426,8 @@ struct UdpShardSink<'a, S = UdpGsoSocket> {
 	last_send_warn: &'a mut Option<std::time::Instant>,
 	send_log: &'a congestion::SendLog,
 	encrypted: bool,
-	pacer: &'a mut Option<pacing::Pacer>,
+	pacer: &'a mut pacing::Pacer,
+	loss_pace: Option<u64>,
 	first_send_at: Option<std::time::Instant>,
 	send_dur: std::time::Duration,
 	cancel_reason: Option<SinkCancelReason>,
@@ -442,7 +443,8 @@ impl<'a, S> UdpShardSink<'a, S> {
 		last_send_warn: &'a mut Option<std::time::Instant>,
 		send_log: &'a congestion::SendLog,
 		encrypted: bool,
-		pacer: &'a mut Option<pacing::Pacer>,
+		pacer: &'a mut pacing::Pacer,
+		loss_pace: Option<u64>,
 	) -> Self {
 		let addr = client_rx.borrow_and_update().addr;
 		Self {
@@ -455,6 +457,7 @@ impl<'a, S> UdpShardSink<'a, S> {
 			send_log,
 			encrypted,
 			pacer,
+			loss_pace,
 			first_send_at: None,
 			send_dur: std::time::Duration::ZERO,
 			cancel_reason: None,
@@ -509,13 +512,13 @@ impl<S: ShardSliceSender> ShardSink for UdpShardSink<'_, S> {
 				Err(SinkCancelReason::Reset)
 			}
 			failed_chunks = async {
-				let Some(pacer) = self.pacer.as_mut() else {
+				let Some(group) = self.pacer.group(shard_size, self.loss_pace) else {
 					record(bytes);
 					return self.socket.send_slice(bytes, shard_size, addr).await;
 				};
 				let mut failed_chunks = 0;
-				for group in bytes.chunks(pacer.group(shard_size) * shard_size) {
-					pacer.wait(group.len() / shard_size, shard_size).await;
+				for group in bytes.chunks(group * shard_size) {
+					self.pacer.wait(group.len() / shard_size, shard_size).await;
 					record(group);
 					failed_chunks += self.socket.send_slice(group, shard_size, addr).await;
 				}
@@ -568,7 +571,7 @@ async fn run_packet_consumer<S: ShardSliceSender>(
 	mut client_rx: watch::Receiver<ClientEndpoint>,
 	send_log: Arc<congestion::SendLog>,
 	last_send_tx: watch::Sender<tokio::time::Instant>,
-	mut pacer: Option<pacing::Pacer>,
+	mut pacer: pacing::Pacer,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	stats_tx: StatsSender,
 	in_flight: Arc<AtomicUsize>,
@@ -770,6 +773,7 @@ async fn run_packet_consumer<S: ShardSliceSender>(
 					send_log.as_ref(),
 					ctx.encrypt_video,
 					&mut pacer,
+					live.loss_pace(),
 				);
 				let stream_res = if ctx.fec_gf16 {
 					match packetizer.packetize_gf16(
@@ -923,7 +927,7 @@ impl VideoPipeline {
 		client_rx: watch::Receiver<ClientEndpoint>,
 		send_log: Arc<congestion::SendLog>,
 		last_send_tx: watch::Sender<tokio::time::Instant>,
-		pacer: Option<pacing::Pacer>,
+		pacer: pacing::Pacer,
 		idr_tx: broadcast::Sender<()>,
 		idr_frame_request_rx: broadcast::Receiver<()>,
 		invalidate_request_rx: broadcast::Receiver<ReferenceRequest>,
@@ -1012,7 +1016,7 @@ impl VideoPipelineInner {
 		client_rx: watch::Receiver<ClientEndpoint>,
 		send_log: Arc<congestion::SendLog>,
 		last_send_tx: watch::Sender<tokio::time::Instant>,
-		pacer: Option<pacing::Pacer>,
+		pacer: pacing::Pacer,
 		idr_tx: broadcast::Sender<()>,
 		idr_frame_request_rx: broadcast::Receiver<()>,
 		invalidate_request_rx: broadcast::Receiver<ReferenceRequest>,
@@ -1105,7 +1109,7 @@ impl VideoPipelineInner {
 		client_rx: watch::Receiver<ClientEndpoint>,
 		send_log: Arc<congestion::SendLog>,
 		last_send_tx: watch::Sender<tokio::time::Instant>,
-		pacer: Option<pacing::Pacer>,
+		pacer: pacing::Pacer,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		idr_tx: broadcast::Sender<()>,
 		stats_tx: StatsSender,
@@ -1363,7 +1367,7 @@ mod tests {
 		let stop = ShutdownManager::<SessionShutdownReason>::new();
 		let mut last_send_warn = None;
 		let send_log = super::congestion::SendLog::new();
-		let mut pacer = None;
+		let mut pacer = super::pacing::Pacer::new(None, true);
 		let mut sink = UdpShardSink::new(
 			&socket,
 			&mut client_rx,
@@ -1373,6 +1377,7 @@ mod tests {
 			&send_log,
 			false,
 			&mut pacer,
+			None,
 		);
 
 		let result = sink.send_shards(&[0u8; 64], 64).await;
@@ -1444,7 +1449,7 @@ mod tests {
 				};
 				let mut last_send_warn = None;
 				let send_log = super::congestion::SendLog::new();
-				let mut pacer = None;
+				let mut pacer = super::pacing::Pacer::new(None, true);
 				let mut sink = UdpShardSink::new(
 					&sender,
 					&mut client_rx,
@@ -1454,6 +1459,7 @@ mod tests {
 					&send_log,
 					false,
 					&mut pacer,
+					None,
 				);
 				// Large enough for multiple data chunks (and parity shards) so
 				// the first `send_slice` suspends after chunk 0.
@@ -1519,7 +1525,7 @@ mod tests {
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
 		let mut last_send_warn = None;
 		let send_log = super::congestion::SendLog::new();
-		let mut pacer = None;
+		let mut pacer = super::pacing::Pacer::new(None, true);
 		let mut sink = UdpShardSink::new(
 			&socket,
 			&mut client_rx,
@@ -1529,6 +1535,7 @@ mod tests {
 			&send_log,
 			false,
 			&mut pacer,
+			None,
 		);
 
 		let result = sink.send_shards(&[0u8; 64], 64).await;
@@ -1583,7 +1590,7 @@ mod tests {
 		let mut packetizer = Packetizer::new(false, keys_rx);
 		let mut last_send_warn = None;
 		let send_log = super::congestion::SendLog::new();
-		let mut pacer = None;
+		let mut pacer = super::pacing::Pacer::new(None, true);
 		let payload = vec![0xAB; 4096];
 		let mut seq = 1u32;
 
@@ -1598,6 +1605,7 @@ mod tests {
 			&send_log,
 			false,
 			&mut pacer,
+			None,
 		);
 		packetizer
 			.packetize_streaming(
@@ -1628,6 +1636,7 @@ mod tests {
 			&send_log,
 			false,
 			&mut pacer,
+			None,
 		);
 		packetizer
 			.packetize_streaming(
@@ -1702,7 +1711,7 @@ mod tests {
 		let mut packetizer = Packetizer::new(false, keys_rx);
 		let mut last_send_warn = None;
 		let send_log = super::congestion::SendLog::new();
-		let mut pacer = None;
+		let mut pacer = super::pacing::Pacer::new(None, true);
 		let payload = vec![0xAB; 4096];
 		let mut seq = 1u32;
 
@@ -1718,6 +1727,7 @@ mod tests {
 				&send_log,
 				false,
 				&mut pacer,
+				None,
 			),
 			client_tx: &client_tx,
 			first_addr,
@@ -1753,6 +1763,7 @@ mod tests {
 			&send_log,
 			false,
 			&mut pacer,
+			None,
 		);
 		packetizer
 			.packetize_streaming(
@@ -1918,7 +1929,7 @@ mod tests {
 				client_rx,
 				send_log,
 				last_send_tx,
-				None,
+				super::pacing::Pacer::new(None, true),
 				stop,
 				stats_tx,
 				in_flight.clone(),
@@ -1995,7 +2006,7 @@ mod tests {
 				client_rx,
 				send_log,
 				last_send_tx,
-				None,
+				super::pacing::Pacer::new(None, true),
 				stop,
 				stats_tx,
 				in_flight.clone(),
@@ -2064,7 +2075,7 @@ mod tests {
 				client_rx,
 				send_log,
 				last_send_tx,
-				None,
+				super::pacing::Pacer::new(None, true),
 				stop.clone(),
 				stats_tx,
 				in_flight.clone(),

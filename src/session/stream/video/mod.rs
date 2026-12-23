@@ -24,6 +24,7 @@ pub(crate) mod http_bitrate;
 pub(crate) mod keep_awake;
 pub(crate) mod link_notice;
 mod live;
+pub(crate) mod loss_pace;
 pub mod pacing;
 mod packetizer;
 mod pipeline;
@@ -738,6 +739,11 @@ impl VideoStreamHandle {
 		self.audio_repeats.store(plan.audio_repeats, Ordering::Relaxed);
 	}
 
+	/// Set the pace of the packets after lost frames.
+	pub fn set_loss_pace(&self, pace: Option<u64>) {
+		self.live.set_loss_pace(pace);
+	}
+
 	/// When each video datagram was sent.
 	pub fn send_log(&self) -> &congestion::SendLog {
 		&self.send_log
@@ -1005,7 +1011,8 @@ impl VideoPort {
 		};
 
 		let address = self.routes.add(keys_rx.clone(), owner);
-		let pacer = context.pace.map(pacing::Pacer::new);
+		// PyroWave has a pace of its own.
+		let pacer = pacing::Pacer::new(context.pace, context.video_format != VideoFormat::PyroWave);
 
 		// Spawn packet handler (PING + sink-reset + keep-awake watcher) — gated behind start.
 		spawn_handle_video_packets(
