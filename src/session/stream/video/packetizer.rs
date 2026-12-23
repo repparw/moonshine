@@ -1,19 +1,21 @@
-use aes_gcm::{
-	Aes128Gcm, Key, Nonce,
-	aead::{AeadInPlace, KeyInit},
-};
 use fec_rs::ReedSolomon;
 use std::collections::{HashMap, hash_map::Entry};
 use std::time::Instant;
 
 use crate::session::SessionKeysReceiver;
+use crate::session::stream::cipher::{Aead, Cipher};
 
+use crate::session::stream::video::gf16;
 use crate::session::stream::video::shard_batch::{ShardBatch, ShardBuf};
 
 /// Maximum allowed number of shards in the encoder (data + parity).
 pub(crate) const MAX_SHARDS: usize = 255;
 
-const NV_VIDEO_PACKET_SIZE: usize = 16;
+pub(crate) const NV_VIDEO_PACKET_SIZE: usize = 16;
+/// The multiFecFlags of every packet.
+const MULTI_FEC_FLAGS: u8 = 0x10;
+/// In multiFecFlags: a PyroWave packet starts with a block (record framing).
+const RECORD_START: u8 = 0x80;
 const RTP_HEADER_SIZE: usize = 12;
 const PADDING_SIZE: usize = 4;
 /// Byte offset where the NvVideoPacket starts within a shard.
@@ -51,6 +53,10 @@ enum RtpFlag {
 	EndOfFrame = 0x2,
 	StartOfFrame = 0x4,
 }
+
+/// In `extraFlags`: the frame is a long-term reference the client acknowledges with control
+/// message 0x0350 once it decoded it.
+pub(crate) const EXTRA_FLAG_LTR_FRAME: u8 = 0x01;
 
 /// The frame types of the video frame header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,19 +99,22 @@ fn write_rtp_header(buf: &mut [u8], sequence_number: u16, timestamp: u32) {
 }
 
 /// Write an NvVideoPacket directly into a byte slice.
+#[allow(clippy::too_many_arguments)]
 fn write_nv_video_packet(
 	buf: &mut [u8],
 	stream_packet_index: u32,
 	frame_index: u32,
 	flags: u8,
+	extra_flags: u8,
+	multi_fec_flags: u8,
 	multi_fec_blocks: u8,
 	fec_info: u32,
 ) {
 	buf[0..4].copy_from_slice(&stream_packet_index.to_le_bytes());
 	buf[4..8].copy_from_slice(&frame_index.to_le_bytes());
 	buf[8] = flags;
-	buf[9] = 0; // reserved
-	buf[10] = 0x10; // multi_fec_flags
+	buf[9] = extra_flags;
+	buf[10] = multi_fec_flags;
 	buf[11] = multi_fec_blocks;
 	buf[12..16].copy_from_slice(&fec_info.to_le_bytes());
 }
@@ -140,6 +149,14 @@ fn copy_header_and_data(
 	}
 }
 
+/// The most bytes of a frame that still get their FEC share with `packet_size` packets: four
+/// blocks of data and parity. An eighth is kept free for PyroWave's padding records.
+pub(crate) fn frame_capacity(packet_size: usize, fec_percentage: u8) -> usize {
+	let data_shards_per_block = MAX_SHARDS * 100 / (100 + fec_percentage as usize);
+	let bytes = MAX_FEC_BLOCKS * data_shards_per_block * packet_size.saturating_sub(NV_VIDEO_PACKET_SIZE);
+	(bytes - bytes / 8).saturating_sub(VIDEO_FRAME_HEADER_SIZE)
+}
+
 #[derive(Clone, Copy)]
 struct BlockSpec {
 	block_index: usize,
@@ -168,6 +185,8 @@ fn write_data_shards(
 	shard_buf: &mut ShardBuf,
 	spec: &BlockSpec,
 	last_block_index: u8,
+	extra_flags: u8,
+	record_starts: Option<&[bool]>,
 	requested_shard_payload_size: usize,
 	packet_data_len: usize,
 	header_bytes: &[u8; VIDEO_FRAME_HEADER_SIZE],
@@ -200,6 +219,13 @@ fn write_data_shards(
 			seq << 8,
 			frame_number,
 			flags,
+			extra_flags,
+			// A PyroWave packet that starts with a block is marked for record framing.
+			if record_starts.is_some_and(|starts| starts.get(data_shard_index) == Some(&true)) {
+				MULTI_FEC_FLAGS | RECORD_START
+			} else {
+				MULTI_FEC_FLAGS
+			},
 			((spec.block_index as u8) << 4) | last_block_index,
 			(block_shard_index << 12 | spec.nr_data_shards << 22 | spec.fec_percentage << 4) as u32,
 		);
@@ -248,12 +274,17 @@ pub(crate) struct Packetizer {
 	keys_rx: SessionKeysReceiver,
 	/// Whether video encryption is enabled by the client.
 	encrypt: bool,
-	/// AES-128-GCM cipher for video encryption, `None` when disabled or uninitialized.
-	cipher: Option<Aes128Gcm>,
+	/// The AEAD of video encryption (AES-128-GCM, or ChaCha20-Poly1305 for a client that picked
+	/// it), `None` when disabled or uninitialized.
+	cipher: Option<Aead>,
 	/// Last seen `remote_input_key_id` — used to detect key rotation.
 	last_key_id: i64,
+	/// The cipher `cipher` was made for.
+	last_cipher: Cipher,
 	/// Monotonically increasing IV counter (one increment per encrypted shard).
 	gcm_iv_counter: u64,
+	/// The GF(2^16) encoder, reshaped for each block.
+	gf16_encoder: Option<reed_solomon_simd::ReedSolomonEncoder>,
 }
 
 impl Packetizer {
@@ -264,7 +295,9 @@ impl Packetizer {
 			encrypt,
 			cipher: None,
 			last_key_id: i64::MIN,
+			last_cipher: Cipher::default(),
 			gcm_iv_counter: 0,
+			gf16_encoder: None,
 		}
 	}
 
@@ -275,22 +308,30 @@ impl Packetizer {
 			return;
 		}
 		let keys = &*self.keys_rx.borrow();
-		if keys.remote_input_key_id == self.last_key_id {
+		let cipher = keys.ciphers.cipher;
+		let new_key = keys.remote_input_key_id != self.last_key_id;
+		if !new_key && cipher == self.last_cipher {
 			return;
 		}
 		self.last_key_id = keys.remote_input_key_id;
-		if keys.remote_input_key.len() != 16 {
+		self.last_cipher = cipher;
+		self.cipher = Aead::session(cipher, keys);
+		if self.cipher.is_none() {
 			tracing::error!(
 				"Video encryption key must be exactly 16 bytes, got {}",
 				keys.remote_input_key.len()
 			);
-			self.cipher = None;
 			return;
 		}
-		let key = Key::<Aes128Gcm>::from_slice(&keys.remote_input_key);
-		self.cipher = Some(Aes128Gcm::new(key));
-		self.gcm_iv_counter = 0;
-		tracing::debug!("Video encryption cipher updated for key_id={}", self.last_key_id);
+		// Only a new key starts the IV counter again: a change of cipher alone may return to a key
+		// that sealed with the counter's earlier values.
+		if new_key {
+			self.gcm_iv_counter = 0;
+		}
+		tracing::debug!(
+			"Video encryption cipher updated for key_id={}: {cipher:?}",
+			self.last_key_id
+		);
 	}
 
 	/// Pre-create FEC encoders for all possible block sizes to avoid
@@ -317,6 +358,7 @@ impl Packetizer {
 		&mut self,
 		encoded_data: &[u8],
 		frame_type: FrameType,
+		extra_flags: u8,
 		requested_packet_size: usize,
 		minimum_fec_packets: u32,
 		fec_percentage: u8,
@@ -324,6 +366,7 @@ impl Packetizer {
 		sequence_number: &mut u32,
 		rtp_timestamp: u32,
 		frame_processing_latency: u16,
+		record_starts: Option<&[bool]>,
 	) -> Result<ShardBatch, ()> {
 		// Eagerly read current encryption key and update cipher if rotated.
 		self.maybe_update_cipher();
@@ -437,7 +480,6 @@ impl Packetizer {
 				if let Some(t) = t_fec_encoder {
 					total_fec_encoder_us += t.elapsed().as_micros();
 				}
-
 				tracing::trace!(
 					"Sending block {} with {} data shards and {} parity shards.",
 					spec.block_index,
@@ -458,6 +500,8 @@ impl Packetizer {
 					&mut shard_buf,
 					&spec,
 					last_block_index,
+					extra_flags,
+					record_starts,
 					requested_shard_payload_size,
 					packet_data_len,
 					&header_bytes,
@@ -488,7 +532,7 @@ impl Packetizer {
 					}
 				}
 
-				self.encrypt_shard_buf(&mut shard_buf, total_shards, frame_number)?;
+				self.encrypt(&mut shard_buf, total_shards, frame_number)?;
 
 				let t_extend = trace_enabled.then(Instant::now);
 				all_shards.extend(shard_buf.into_batch());
@@ -533,6 +577,8 @@ impl Packetizer {
 					&mut shard_buf,
 					&spec,
 					last_block_index,
+					extra_flags,
+					record_starts,
 					requested_shard_payload_size,
 					packet_data_len,
 					&header_bytes,
@@ -577,7 +623,7 @@ impl Packetizer {
 					}
 				}
 
-				self.encrypt_shard_buf(&mut plan.shard_buf, plan.spec.total_shards(), frame_number)?;
+				self.encrypt(&mut plan.shard_buf, plan.spec.total_shards(), frame_number)?;
 
 				let t_extend = trace_enabled.then(Instant::now);
 				all_shards.extend(plan.shard_buf.into_batch());
@@ -598,29 +644,134 @@ impl Packetizer {
 		Ok(all_shards)
 	}
 
-	fn encrypt_shard_buf(
+	/// Packetize an encoded frame with GF(2^16) FEC (see [`gf16`]), for a client that asked for it.
+	#[allow(clippy::too_many_arguments)]
+	pub fn packetize_gf16(
 		&mut self,
-		shard_buf: &mut ShardBuf,
-		total_shards: usize,
+		encoded_data: &[u8],
+		frame_type: FrameType,
+		extra_flags: u8,
+		requested_packet_size: usize,
+		minimum_fec_packets: u32,
+		fec_percentage: u8,
 		frame_number: u32,
-	) -> Result<(), ()> {
+		sequence_number: &mut u32,
+		rtp_timestamp: u32,
+		frame_processing_latency: u16,
+	) -> Result<ShardBatch, ()> {
+		self.maybe_update_cipher();
+
+		let shard_size = gf16::shard_size(requested_packet_size - NV_VIDEO_PACKET_SIZE).ok_or(())?;
+		let frame_len = VIDEO_FRAME_HEADER_SIZE + encoded_data.len();
+		let nr_data_shards = frame_len.div_ceil(shard_size);
+		let Some(blocks) = gf16::blocks(nr_data_shards, fec_percentage, minimum_fec_packets) else {
+			tracing::warn!("Encoded frame {frame_number} needs {nr_data_shards} packets, exceeding the wire limit.");
+			return Err(());
+		};
+		let header = VideoFrameHeader {
+			header_type: 0x01,
+			frame_processing_latency,
+			frame_type: frame_type as u8,
+			last_payload_len: (frame_len - (nr_data_shards - 1) * shard_size) as u32,
+		};
+		let mut header_bytes = [0u8; VIDEO_FRAME_HEADER_SIZE];
+		header.serialize(&mut header_bytes);
+
+		let shard_offset = PAYLOAD_OFFSET + gf16::BLOCK_HEADER_SIZE;
+		let packet_size = shard_offset + shard_size;
+		let prefix_size = if self.cipher.is_some() { ENC_PREFIX_SIZE } else { 0 };
+		let block_count = blocks.len();
+		// Moonlight's 2-bit block fields cannot count 16 blocks; the block header does.
+		let last_block_index = ((block_count - 1).min(3) as u8) << 6;
+		let mut all_shards = ShardBatch::empty();
+		for (block_index, &(start, data_shards, parity_shards)) in blocks.iter().enumerate() {
+			let total_shards = data_shards + parity_shards;
+			let mut shard_buf = ShardBuf::new(total_shards, packet_size, prefix_size);
+			for index in 0..data_shards {
+				let offset = (start + index) * shard_size;
+				copy_header_and_data(
+					&mut shard_buf.shard_mut(index)[shard_offset..],
+					&header_bytes,
+					encoded_data,
+					offset,
+					shard_size.min(frame_len - offset),
+				);
+			}
+			if parity_shards > 0 {
+				let failed = |e| tracing::warn!("Failed to encode GF(2^16) parity: {e}");
+				let encoder = match self.gf16_encoder.as_mut() {
+					Some(encoder) => {
+						encoder.reset(data_shards, parity_shards, shard_size).map_err(failed)?;
+						encoder
+					},
+					None => self.gf16_encoder.insert(
+						reed_solomon_simd::ReedSolomonEncoder::new(data_shards, parity_shards, shard_size)
+							.map_err(failed)?,
+					),
+				};
+				for index in 0..data_shards {
+					encoder
+						.add_original_shard(&shard_buf.shard_mut(index)[shard_offset..])
+						.map_err(failed)?;
+				}
+				let result = encoder.encode().map_err(failed)?;
+				for (index, recovery) in result.recovery_iter().enumerate() {
+					shard_buf.shard_mut(data_shards + index)[shard_offset..].copy_from_slice(recovery);
+				}
+			}
+			for index in 0..total_shards {
+				let shard = shard_buf.shard_mut(index);
+				write_rtp_header(shard, *sequence_number as u16, rtp_timestamp);
+				let mut flags = RtpFlag::ContainsPicData as u8;
+				if index == 0 {
+					flags |= RtpFlag::StartOfFrame as u8;
+				}
+				if index + 1 == data_shards {
+					flags |= RtpFlag::EndOfFrame as u8;
+				}
+				write_nv_video_packet(
+					&mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE],
+					*sequence_number << 8,
+					frame_number,
+					flags,
+					extra_flags,
+					MULTI_FEC_FLAGS | gf16::MULTI_FEC_FLAG,
+					((block_index.min(3) as u8) << 4) | last_block_index,
+					u32::from(fec_percentage) << 4,
+				);
+				let block = gf16::BlockHeader {
+					shard_index: index as u16,
+					data_shards: data_shards as u16,
+					parity_shards: parity_shards as u16,
+					block_index: block_index as u8,
+					block_count: block_count as u8,
+				};
+				shard[PAYLOAD_OFFSET..shard_offset].copy_from_slice(&block.encode());
+				*sequence_number += 1;
+			}
+			self.encrypt(&mut shard_buf, total_shards, frame_number)?;
+			all_shards.extend(shard_buf.into_batch());
+		}
+		Ok(all_shards)
+	}
+
+	/// Encrypts each of the `count` shards of `shard_buf` in place, if video encryption is on.
+	fn encrypt(&mut self, shard_buf: &mut ShardBuf, count: usize, frame_number: u32) -> Result<(), ()> {
 		let Some(cipher) = &self.cipher else {
 			return Ok(());
 		};
-		for shard_index in 0..total_shards {
+		for shard_index in 0..count {
 			// Build the 12-byte IV: bytes 0..8 = counter (LE), byte 11 = 'V'.
 			let mut iv = [0u8; 12];
 			iv[..8].copy_from_slice(&self.gcm_iv_counter.to_le_bytes());
 			iv[11] = b'V';
 			self.gcm_iv_counter += 1;
 
-			let nonce = Nonce::from_slice(&iv);
-
 			// Encrypt the shard data in-place, returning a detached 16-byte tag.
 			let shard_data = shard_buf.shard_mut(shard_index);
 			let tag = cipher
-				.encrypt_in_place_detached(nonce, b"", shard_data)
-				.map_err(|e| tracing::warn!("Failed to encrypt video shard: {e}"))?;
+				.seal(&iv, b"", shard_data)
+				.ok_or_else(|| tracing::warn!("Failed to encrypt video shard."))?;
 
 			// Fill the encryption prefix: iv(12) + frameNumber(4) + tag(16).
 			let prefix = shard_buf.prefix_mut(shard_index);
@@ -654,12 +805,18 @@ impl Packetizer {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aes_gcm::{
+		Aes128Gcm, Key, Nonce,
+		aead::{AeadInPlace, KeyInit},
+	};
 	use std::collections::BTreeMap;
 
 	fn packetizer() -> Packetizer {
 		let (_, keys) = tokio::sync::watch::channel(crate::session::SessionKeyData {
 			remote_input_key: vec![0x42; 16],
 			remote_input_key_id: 1,
+			ids: crate::session::stream::client_ids::ClientIds::generate(),
+			ciphers: Default::default(),
 		});
 		Packetizer::new(false, keys)
 	}
@@ -697,7 +854,7 @@ mod tests {
 		] {
 			let data = frame(shards);
 			let batch = packetizer()
-				.packetize(&data, FrameType::Key, 80, 2, 20, 1, &mut 0, 0, 0)
+				.packetize(&data, FrameType::Key, 0, 80, 2, 20, 1, &mut 0, 0, 0, None)
 				.unwrap();
 			let blocks = blocks(&batch);
 			let wire: Vec<_> = blocks.iter().map(|block| counts(block[0])).collect();
@@ -715,7 +872,7 @@ mod tests {
 	#[test]
 	fn oversized_frame_does_not_consume_sequence_numbers() {
 		let mut sequence = 77;
-		let result = packetizer().packetize(&frame(4093), FrameType::Key, 80, 2, 20, 1, &mut sequence, 0, 0);
+		let result = packetizer().packetize(&frame(4093), FrameType::Key, 0, 80, 2, 20, 1, &mut sequence, 0, 0, None);
 		assert!(result.is_err());
 		assert_eq!(sequence, 77);
 	}
@@ -729,6 +886,7 @@ mod tests {
 				.packetize(
 					&frame(data_shards),
 					FrameType::Key,
+					0,
 					80,
 					minimum,
 					percentage,
@@ -736,6 +894,7 @@ mod tests {
 					&mut 0,
 					0,
 					0,
+					None,
 				)
 				.unwrap();
 			for block in blocks(&batch) {
@@ -757,6 +916,8 @@ mod tests {
 		let (tx, rx) = tokio::sync::watch::channel(crate::session::SessionKeyData {
 			remote_input_key: key.to_vec(),
 			remote_input_key_id: key_id,
+			ids: crate::session::stream::client_ids::ClientIds::generate(),
+			ciphers: Default::default(),
 		});
 		(Packetizer::new(true, rx), tx)
 	}
@@ -767,6 +928,7 @@ mod tests {
 	fn reference_single_pass(
 		encoded_data: &[u8],
 		frame_type: FrameType,
+		extra_flags: u8,
 		requested_packet_size: usize,
 		minimum_fec_packets: u32,
 		fec_percentage: u8,
@@ -774,6 +936,7 @@ mod tests {
 		sequence_number: &mut u32,
 		rtp_timestamp: u32,
 		frame_processing_latency: u16,
+		record_starts: Option<&[bool]>,
 		cipher: Option<&Aes128Gcm>,
 		gcm_iv_counter: &mut u64,
 	) -> (Vec<u8>, usize) {
@@ -830,8 +993,12 @@ mod tests {
 				nv[0..4].copy_from_slice(&(*sequence_number << 8).to_le_bytes());
 				nv[4..8].copy_from_slice(&frame_number.to_le_bytes());
 				nv[8] = flags;
-				nv[9] = 0;
-				nv[10] = 0x10;
+				nv[9] = extra_flags;
+				nv[10] = if record_starts.is_some_and(|starts| starts.get(data_shard_index) == Some(&true)) {
+					MULTI_FEC_FLAGS | RECORD_START
+				} else {
+					MULTI_FEC_FLAGS
+				};
 				nv[11] = ((block_index as u8) << 4) | last_block_index;
 				let fec_info = (block_shard_index << 12 | block_data_shards << 22 | block_fec_pct << 4) as u32;
 				nv[12..16].copy_from_slice(&fec_info.to_le_bytes());
@@ -886,106 +1053,126 @@ mod tests {
 		struct PlaintextCase {
 			data: Vec<u8>,
 			frame_type: FrameType,
+			extra_flags: u8,
 			pkt_size: usize,
 			min_fec: u32,
 			fec_pct: u8,
 			frame_no: u32,
 			ts: u32,
 			latency: u16,
+			record_starts: Option<Vec<bool>>,
 		}
 
 		let mut warmed = packetizer();
 		warmed.warm_up(20, 2);
 		assert_eq!(warmed.fec_encoders.len(), 252);
 
+		let record_starts_300: Vec<bool> = (0..300).map(|i| i % 17 == 0).collect();
+
 		let cases = [
 			// 1-block with parity
 			PlaintextCase {
 				data: frame(50),
 				frame_type: FrameType::Predicted,
+				extra_flags: 0,
 				pkt_size: 80,
 				min_fec: 2,
 				fec_pct: 20,
 				frame_no: 1,
 				ts: 1000,
 				latency: 12,
+				record_starts: None,
 			},
-			// 2-block with parity (multi-block phased path)
+			// 2-block with parity, LTR flag, and PyroWave record starts (multi-block phased path)
 			PlaintextCase {
 				data: frame(300),
 				frame_type: FrameType::Key,
+				extra_flags: EXTRA_FLAG_LTR_FRAME,
 				pkt_size: 80,
 				min_fec: 2,
 				fec_pct: 20,
 				frame_no: 2,
 				ts: 2000,
 				latency: 34,
+				record_starts: Some(record_starts_300),
 			},
 			// 3-block with parity
 			PlaintextCase {
 				data: frame(600),
 				frame_type: FrameType::Recovery,
+				extra_flags: 0,
 				pkt_size: 80,
 				min_fec: 2,
 				fec_pct: 20,
 				frame_no: 3,
 				ts: 3000,
 				latency: 56,
+				record_starts: None,
 			},
 			// 4-block with parity
 			PlaintextCase {
 				data: frame(900),
 				frame_type: FrameType::Key,
+				extra_flags: EXTRA_FLAG_LTR_FRAME,
 				pkt_size: 80,
 				min_fec: 2,
 				fec_pct: 20,
 				frame_no: 4,
 				ts: 4000,
 				latency: 78,
+				record_starts: None,
 			},
 			// Mixed 0-parity + parity: [(253, 0), (252, 3), (252, 3), (252, 3)]
 			PlaintextCase {
 				data: frame(1009),
 				frame_type: FrameType::Key,
+				extra_flags: 0,
 				pkt_size: 80,
 				min_fec: 2,
 				fec_pct: 20,
 				frame_no: 5,
 				ts: 5000,
 				latency: 90,
+				record_starts: None,
 			},
 			// 1-block 0-parity
 			PlaintextCase {
 				data: frame(50),
 				frame_type: FrameType::Predicted,
+				extra_flags: EXTRA_FLAG_LTR_FRAME,
 				pkt_size: 80,
 				min_fec: 0,
 				fec_pct: 0,
 				frame_no: 6,
 				ts: 6000,
 				latency: 11,
+				record_starts: Some(vec![true, false, true]),
 			},
 			// 4-block 0-parity
 			PlaintextCase {
 				data: frame(1020),
 				frame_type: FrameType::Key,
+				extra_flags: 0,
 				pkt_size: 80,
 				min_fec: 0,
 				fec_pct: 0,
 				frame_no: 7,
 				ts: 7000,
 				latency: 22,
+				record_starts: None,
 			},
 			// Undersized last shard across 2 parity blocks
 			PlaintextCase {
 				data: (0..19_001).map(|i| (i % 251) as u8).collect(),
 				frame_type: FrameType::Recovery,
+				extra_flags: 0,
 				pkt_size: 80,
 				min_fec: 2,
 				fec_pct: 20,
 				frame_no: 8,
 				ts: 8000,
 				latency: 33,
+				record_starts: None,
 			},
 		];
 
@@ -1000,6 +1187,7 @@ mod tests {
 				.packetize(
 					&case.data,
 					case.frame_type,
+					case.extra_flags,
 					case.pkt_size,
 					case.min_fec,
 					case.fec_pct,
@@ -1007,12 +1195,14 @@ mod tests {
 					&mut seq_cold,
 					case.ts,
 					case.latency,
+					case.record_starts.as_deref(),
 				)
 				.unwrap();
 			let batch_warmed = warmed
 				.packetize(
 					&case.data,
 					case.frame_type,
+					case.extra_flags,
 					case.pkt_size,
 					case.min_fec,
 					case.fec_pct,
@@ -1020,11 +1210,13 @@ mod tests {
 					&mut seq_warmed,
 					case.ts,
 					case.latency,
+					case.record_starts.as_deref(),
 				)
 				.unwrap();
 			let (ref_bytes, ref_stride) = reference_single_pass(
 				&case.data,
 				case.frame_type,
+				case.extra_flags,
 				case.pkt_size,
 				case.min_fec,
 				case.fec_pct,
@@ -1032,6 +1224,7 @@ mod tests {
 				&mut seq_ref,
 				case.ts,
 				case.latency,
+				case.record_starts.as_deref(),
 				None,
 				&mut iv_ref,
 			);
@@ -1074,11 +1267,24 @@ mod tests {
 
 		for (idx, (data, frame_type, frame_no)) in cases.iter().enumerate() {
 			let batch = pkt
-				.packetize(data, *frame_type, 80, 2, 20, *frame_no, &mut seq, *frame_no * 90, 17)
+				.packetize(
+					data,
+					*frame_type,
+					0,
+					80,
+					2,
+					20,
+					*frame_no,
+					&mut seq,
+					*frame_no * 90,
+					17,
+					None,
+				)
 				.unwrap();
 			let (ref_bytes, ref_stride) = reference_single_pass(
 				data,
 				*frame_type,
+				0,
 				80,
 				2,
 				20,
@@ -1086,6 +1292,7 @@ mod tests {
 				&mut seq_ref,
 				*frame_no * 90,
 				17,
+				None,
 				Some(&cipher),
 				&mut iv_ref,
 			);
@@ -1105,6 +1312,7 @@ mod tests {
 			let (plain_ref, plain_stride) = reference_single_pass(
 				data,
 				*frame_type,
+				0,
 				80,
 				2,
 				20,
@@ -1112,6 +1320,7 @@ mod tests {
 				&mut plain_seq,
 				*frame_no * 90,
 				17,
+				None,
 				None,
 				&mut unused_iv,
 			);
@@ -1152,7 +1361,7 @@ mod tests {
 
 		let mut seq = 1u32;
 		let batch = packetizer()
-			.packetize(&data, FrameType::Key, 1392, 2, 20, 584, &mut seq, 90_000, 5)
+			.packetize(&data, FrameType::Key, 0, 1392, 2, 20, 584, &mut seq, 90_000, 5, None)
 			.unwrap();
 
 		let mut seq_ref = 1u32;
@@ -1160,6 +1369,7 @@ mod tests {
 		let (ref_bytes, ref_stride) = reference_single_pass(
 			&data,
 			FrameType::Key,
+			0,
 			1392,
 			2,
 			20,
@@ -1167,6 +1377,7 @@ mod tests {
 			&mut seq_ref,
 			90_000,
 			5,
+			None,
 			None,
 			&mut iv_ref,
 		);
@@ -1201,11 +1412,24 @@ mod tests {
 		// Frame 1 and Frame 2 under key 1: IV counter advances monotonically.
 		for frame_no in [1u32, 2u32] {
 			let batch = pkt
-				.packetize(&data, FrameType::Key, 80, 2, 20, frame_no, &mut seq, frame_no * 10, 1)
+				.packetize(
+					&data,
+					FrameType::Key,
+					0,
+					80,
+					2,
+					20,
+					frame_no,
+					&mut seq,
+					frame_no * 10,
+					1,
+					None,
+				)
 				.unwrap();
 			let (ref_bytes, _) = reference_single_pass(
 				&data,
 				FrameType::Key,
+				0,
 				80,
 				2,
 				20,
@@ -1213,6 +1437,7 @@ mod tests {
 				&mut seq_ref,
 				frame_no * 10,
 				1,
+				None,
 				Some(&cipher1),
 				&mut iv_ref,
 			);
@@ -1225,16 +1450,19 @@ mod tests {
 		tx.send(crate::session::SessionKeyData {
 			remote_input_key: key2.to_vec(),
 			remote_input_key_id: 2,
+			ids: crate::session::stream::client_ids::ClientIds::generate(),
+			ciphers: Default::default(),
 		})
 		.unwrap();
 		iv_ref = 0;
 
 		let batch3 = pkt
-			.packetize(&data, FrameType::Key, 80, 2, 20, 3, &mut seq, 30, 1)
+			.packetize(&data, FrameType::Key, 0, 80, 2, 20, 3, &mut seq, 30, 1, None)
 			.unwrap();
 		let (ref_bytes3, _) = reference_single_pass(
 			&data,
 			FrameType::Key,
+			0,
 			80,
 			2,
 			20,
@@ -1242,6 +1470,7 @@ mod tests {
 			&mut seq_ref,
 			30,
 			1,
+			None,
 			Some(&cipher2),
 			&mut iv_ref,
 		);
@@ -1270,20 +1499,20 @@ mod tests {
 
 		let mut seq = 77u32;
 		let first = pkt
-			.packetize(&frame(300), FrameType::Key, 80, 2, 20, 1, &mut seq, 0, 0)
+			.packetize(&frame(300), FrameType::Key, 0, 80, 2, 20, 1, &mut seq, 0, 0, None)
 			.unwrap();
 		let saved_seq = seq;
 		let saved_iv = pkt.gcm_iv_counter;
 		assert_eq!(saved_iv, first.shard_count() as u64);
 
-		let err = pkt.packetize(&frame(4093), FrameType::Key, 80, 2, 20, 2, &mut seq, 0, 0);
+		let err = pkt.packetize(&frame(4093), FrameType::Key, 0, 80, 2, 20, 2, &mut seq, 0, 0, None);
 		assert!(err.is_err());
 		assert_eq!(seq, saved_seq);
 		assert_eq!(pkt.gcm_iv_counter, saved_iv);
 
 		// Subsequent valid frame continues seamlessly from preserved sequence and IV state.
 		let next = pkt
-			.packetize(&frame(300), FrameType::Predicted, 80, 2, 20, 3, &mut seq, 0, 0)
+			.packetize(&frame(300), FrameType::Predicted, 0, 80, 2, 20, 3, &mut seq, 0, 0, None)
 			.unwrap();
 		assert_eq!(seq, saved_seq.wrapping_add(next.shard_count() as u32));
 		assert_eq!(pkt.gcm_iv_counter, saved_iv + next.shard_count() as u64);
@@ -1299,11 +1528,12 @@ mod tests {
 			let mut iv_ref = 0u64;
 
 			let batch = packetizer()
-				.packetize(&data, FrameType::Key, 80, 2, 20, 42, &mut seq, 1234, 7)
+				.packetize(&data, FrameType::Key, 0, 80, 2, 20, 42, &mut seq, 1234, 7, None)
 				.unwrap();
 			let (ref_bytes, _) = reference_single_pass(
 				&data,
 				FrameType::Key,
+				0,
 				80,
 				2,
 				20,
@@ -1311,6 +1541,7 @@ mod tests {
 				&mut seq_ref,
 				1234,
 				7,
+				None,
 				None,
 				&mut iv_ref,
 			);
@@ -1333,7 +1564,7 @@ mod tests {
 		for data_shards in [300usize, 600, 900, 1009] {
 			let data = frame(data_shards);
 			let batch = packetizer()
-				.packetize(&data, FrameType::Key, 80, 2, 20, 99, &mut 0, 0, 0)
+				.packetize(&data, FrameType::Key, 0, 80, 2, 20, 99, &mut 0, 0, 0, None)
 				.unwrap();
 
 			for (block_idx, block) in blocks(&batch).into_iter().enumerate() {
