@@ -320,9 +320,10 @@ impl Packetizer {
 		});
 		let total_parity: usize = blocks.clone().map(|(_, parity, _)| parity).sum();
 
-		let t_alloc = Instant::now();
+		let trace_enabled = tracing::enabled!(tracing::Level::TRACE);
+		let t_alloc = trace_enabled.then(Instant::now);
 		let mut all_shards = ShardBatch::new(nr_data_shards + total_parity, prefix_size + requested_shard_size);
-		let total_alloc_us = t_alloc.elapsed().as_micros();
+		let total_alloc_us = t_alloc.map_or(0, |t| t.elapsed().as_micros());
 		let mut total_data_write_us = 0u128;
 		let mut total_fec_encoder_us = 0u128;
 		let mut total_fec_compute_us = 0u128;
@@ -335,19 +336,21 @@ impl Packetizer {
 			let mut shard_buf = all_shards.block_mut(offset, total_shards, prefix_size);
 			offset += total_shards;
 
-			let t_fec_encoder = Instant::now();
+			let t_fec_encoder = trace_enabled.then(Instant::now);
 			let encoder = if nr_parity_shards > 0 {
 				Some(self.get_fec_encoder(nr_data_shards, nr_parity_shards)?)
 			} else {
 				None
 			};
-			total_fec_encoder_us += t_fec_encoder.elapsed().as_micros();
+			if let Some(t) = t_fec_encoder {
+				total_fec_encoder_us += t.elapsed().as_micros();
+			}
 
 			tracing::trace!(
 				"Sending block {block_index} with {nr_data_shards} data shards and {nr_parity_shards} parity shards."
 			);
 
-			let t_data_write = Instant::now();
+			let t_data_write = trace_enabled.then(Instant::now);
 
 			// Write data shards directly into the flat buffer.
 			for (block_shard_index, data_shard_index) in data.enumerate() {
@@ -399,21 +402,25 @@ impl Packetizer {
 				*sequence_number += 1;
 			}
 
-			total_data_write_us += t_data_write.elapsed().as_micros();
+			if let Some(t) = t_data_write {
+				total_data_write_us += t.elapsed().as_micros();
+			}
 
 			if let Some(encoder) = encoder {
 				// Create FEC-compatible slice views into the flat buffer.
 				let mut fec_slices = shard_buf.as_fec_slices();
 
-				let t_fec_compute = Instant::now();
+				let t_fec_compute = trace_enabled.then(Instant::now);
 
 				encoder
 					.encode(&mut fec_slices)
 					.map_err(|e| tracing::warn!("Failed to encode packet as FEC shards: {e}"))?;
 
-				total_fec_compute_us += t_fec_compute.elapsed().as_micros();
+				if let Some(t) = t_fec_compute {
+					total_fec_compute_us += t.elapsed().as_micros();
+				}
 
-				let t_fec_headers = Instant::now();
+				let t_fec_headers = trace_enabled.then(Instant::now);
 
 				// Write headers for parity shards. FEC overwrites the entire shard
 				// content, so we patch the fields Moonlight needs afterward.
@@ -437,7 +444,9 @@ impl Packetizer {
 					*sequence_number += 1;
 				}
 
-				total_fec_headers_us += t_fec_headers.elapsed().as_micros();
+				if let Some(t) = t_fec_headers {
+					total_fec_headers_us += t.elapsed().as_micros();
+				}
 			}
 
 			self.encrypt(&mut shard_buf, total_shards, frame_number)?;
