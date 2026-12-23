@@ -73,8 +73,9 @@ pub(crate) struct LaunchSpec<'a> {
 	pub sandbox: &'a SandboxConfig,
 	/// The application's name, for its lines in the journal.
 	pub name: &'a str,
-	/// Tags the session's pads (see [`super::device_tag`]).
 	pub session_name: &'a str,
+	/// Tags the session's pads (see [`super::device_tag`]) and names its uinput proxy.
+	pub device_name: &'a str,
 	pub command: &'a [String],
 	/// `KEY=value` entries; the whole environment of the application.
 	pub envs: Vec<String>,
@@ -194,8 +195,8 @@ impl SandboxedApplication {
 			.collect();
 		// The uinput proxy, at /dev/uinput in the sandbox.
 		let uinput_proxy = {
-			let (session_name, tag) = (spec.session_name.to_string(), super::device_tag(spec.session_name));
-			tokio::task::spawn_blocking(move || UinputProxy::start(&session_name, &tag))
+			let (name, tag) = (spec.device_name.to_string(), super::device_tag(spec.device_name));
+			tokio::task::spawn_blocking(move || UinputProxy::start(&name, &tag))
 				.await
 				.map_err(|e| e.to_string())
 				.and_then(|result| result)
@@ -334,7 +335,7 @@ impl SandboxedApplication {
 
 		// 6. The device task.
 		let devices = DeviceTask::start(
-			super::device_tag(spec.session_name),
+			super::device_tag(spec.device_name),
 			helper_socket,
 			spec.host_gamepads,
 			bound_nodes,
@@ -653,7 +654,8 @@ fn prepare_user_manager(spec: &LaunchSpec<'_>) -> Option<(SandboxCgroup, UserMan
 ///
 /// The desktop's session bus stays. With a user manager, it is at [`user_manager::HOST_BUS`], for
 /// when the manager does not get ready. Without one, it is at its own place, where
-/// `DBUS_SESSION_BUS_ADDRESS` points.
+/// `DBUS_SESSION_BUS_ADDRESS` points: that can be another socket than `bus`, as in a container that
+/// starts a bus for Moonshine.
 ///
 /// `None` when `$XDG_RUNTIME_DIR` is not known: the application then sees the host's.
 fn private_runtime(manager: Option<&UserManagerSpec>, spec: &LaunchSpec<'_>) -> Option<PrivateRuntime> {
@@ -682,10 +684,24 @@ fn private_runtime(manager: Option<&UserManagerSpec>, spec: &LaunchSpec<'_>) -> 
 	match manager {
 		Some(manager) if manager.fallback_bus.is_some() => binds.push((bus, dir.join(user_manager::HOST_BUS))),
 		Some(_) => {},
-		None if bus.exists() => binds.push((bus.clone(), bus)),
-		None => {},
+		None => {
+			let bus = env_value(&spec.envs, "DBUS_SESSION_BUS_ADDRESS")
+				.and_then(unix_bus_path)
+				.filter(|path| path.starts_with(&dir))
+				.unwrap_or(bus);
+			if bus.exists() {
+				binds.push((bus.clone(), bus));
+			}
+		},
 	}
 	Some(PrivateRuntime { dir, binds })
+}
+
+/// The socket of a D-Bus address such as `unix:path=/run/user/1000/bus,guid=0123`.
+fn unix_bus_path(address: &str) -> Option<PathBuf> {
+	let options = address.strip_prefix("unix:")?;
+	let path = options.split(',').find_map(|option| option.strip_prefix("path="))?;
+	Some(PathBuf::from(path))
 }
 
 /// The application's `$XDG_RUNTIME_DIR`, when it is absolute.
@@ -1160,6 +1176,7 @@ mod tests {
 			sandbox,
 			name: "app",
 			session_name: "moonshine",
+			device_name: "moonshine",
 			command: &[],
 			envs,
 			working_directory: None,
@@ -1209,6 +1226,33 @@ mod tests {
 				same("bus"),
 			]
 		);
+	}
+
+	#[test]
+	fn without_a_user_manager_the_sandbox_gets_the_applications_bus() {
+		let runtime = tempfile::tempdir().unwrap();
+		let dir = runtime.path();
+		for entry in ["bus", "bus-moonshine"] {
+			std::fs::write(dir.join(entry), b"").unwrap();
+		}
+		let sandbox = SandboxConfig::default();
+		let binds = |address: String| {
+			let envs = vec![
+				format!("XDG_RUNTIME_DIR={}", dir.display()),
+				format!("DBUS_SESSION_BUS_ADDRESS={address}"),
+			];
+			private_runtime(None, &spec_with_envs(&sandbox, envs)).unwrap().binds
+		};
+		let same = |name: &str| vec![(dir.join(name), dir.join(name))];
+		let own = dir.join("bus-moonshine");
+		assert_eq!(binds(format!("unix:path={}", own.display())), same("bus-moonshine"));
+		assert_eq!(
+			binds(format!("unix:path={},guid=0123", own.display())),
+			same("bus-moonshine")
+		);
+		// The sandbox has the host's other paths, and an abstract socket has none.
+		assert_eq!(binds("unix:path=/tmp/elsewhere".into()), same("bus"));
+		assert_eq!(binds("unix:abstract=/tmp/dbus-x".into()), same("bus"));
 	}
 
 	#[test]

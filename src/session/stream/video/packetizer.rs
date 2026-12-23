@@ -165,6 +165,7 @@ struct BlockSpec {
 	nr_data_shards: usize,
 	nr_parity_shards: usize,
 	fec_percentage: usize,
+	shard_offset: usize,
 	data_seq_start: u32,
 	parity_seq_start: u32,
 }
@@ -173,11 +174,6 @@ impl BlockSpec {
 	fn total_shards(&self) -> usize {
 		self.nr_data_shards + self.nr_parity_shards
 	}
-}
-
-struct BlockPlan {
-	spec: BlockSpec,
-	shard_buf: ShardBuf,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -352,7 +348,7 @@ impl Packetizer {
 	/// Packetize an encoded frame into a batch of network-ready shards.
 	///
 	/// Returns a `ShardBatch` containing all data + parity shards packed
-	/// contiguously in a single allocation per block.
+	/// contiguously in a single allocation per frame.
 	#[allow(clippy::too_many_arguments)]
 	pub fn packetize(
 		&mut self,
@@ -422,13 +418,12 @@ impl Packetizer {
 
 		tracing::trace!("Sending {nr_blocks} blocks of video data.");
 
-		// Accumulate all blocks into a single batch.
-		let mut all_shards = ShardBatch::empty();
-
-		// Precompute block layouts and count parity-bearing blocks before any ShardBuf
-		// allocation so 1-block and 0-parity frames stay on the single-pass path.
+		// Precompute block layouts, total parity, and parity-bearing block count before
+		// allocating the frame batch so 1-block and 0-parity frames stay on the single-pass path.
 		let mut specs: [Option<BlockSpec>; MAX_FEC_BLOCKS] = [None; MAX_FEC_BLOCKS];
+		let mut total_parity = 0usize;
 		let mut parity_blocks = 0usize;
+		let mut shard_offset = 0usize;
 		let mut next_seq = *sequence_number;
 
 		for (block_index, slot) in specs.iter_mut().take(nr_blocks).enumerate() {
@@ -439,6 +434,7 @@ impl Packetizer {
 
 			let (nr_parity_shards, block_fec_percentage) =
 				fec_parameters(nr_data_shards, fec_percentage, minimum_fec_packets);
+			total_parity += nr_parity_shards;
 			if nr_parity_shards > 0 {
 				parity_blocks += 1;
 			}
@@ -454,23 +450,28 @@ impl Packetizer {
 				nr_data_shards,
 				nr_parity_shards,
 				fec_percentage: block_fec_percentage,
+				shard_offset,
 				data_seq_start,
 				parity_seq_start,
 			});
+			shard_offset += nr_data_shards + nr_parity_shards;
 		}
 
 		let trace_enabled = tracing::enabled!(tracing::Level::TRACE);
-		let mut total_alloc_us = 0u128;
+		let t_alloc = trace_enabled.then(Instant::now);
+		let mut all_shards = ShardBatch::new(nr_data_shards + total_parity, prefix_size + requested_shard_size);
+		let total_alloc_us = t_alloc.map_or(0, |t| t.elapsed().as_micros());
 		let mut total_data_write_us = 0u128;
 		let mut total_fec_encoder_us = 0u128;
 		let mut total_fec_compute_us = 0u128;
 		let mut total_fec_headers_us = 0u128;
-		let mut total_extend_us = 0u128;
 
 		if parity_blocks < 2 {
-			// Single-pass path for 1-block and 0-parity frames so peak live buffer memory
-			// stays bounded to one ShardBuf at a time.
+			// Single-pass path for 1-block and 0-parity frames so each block stays hot in cache.
 			for spec in specs.into_iter().flatten() {
+				let total_shards = spec.total_shards();
+				let mut shard_buf = all_shards.block_mut(spec.shard_offset, total_shards, prefix_size);
+
 				let t_fec_encoder = trace_enabled.then(Instant::now);
 				let encoder = if spec.nr_parity_shards > 0 {
 					Some(self.get_fec_encoder(spec.nr_data_shards, spec.nr_parity_shards)?)
@@ -486,14 +487,6 @@ impl Packetizer {
 					spec.nr_data_shards,
 					spec.nr_parity_shards
 				);
-
-				// Single allocation for all shards in this block (data + parity), zeroed.
-				let total_shards = spec.total_shards();
-				let t_alloc = trace_enabled.then(Instant::now);
-				let mut shard_buf = ShardBuf::new(total_shards, requested_shard_size, prefix_size);
-				if let Some(t) = t_alloc {
-					total_alloc_us += t.elapsed().as_micros();
-				}
 
 				let t_data_write = trace_enabled.then(Instant::now);
 				write_data_shards(
@@ -533,23 +526,14 @@ impl Packetizer {
 				}
 
 				self.encrypt(&mut shard_buf, total_shards, frame_number)?;
-
-				let t_extend = trace_enabled.then(Instant::now);
-				all_shards.extend(shard_buf.into_batch());
-				if let Some(t) = t_extend {
-					total_extend_us += t.elapsed().as_micros();
-				}
-
-				tracing::trace!("Finished sending frame {frame_number}.");
 			}
 		} else {
 			// Phased path for frames with 2..=4 parity-bearing blocks: build all data shards
-			// first so Rayon FEC encodes run back to back without inter-block allocation/copy
+			// first so Rayon FEC encodes run back to back without inter-block copy/encrypt
 			// gaps that let worker threads cool down.
-			let mut plans: [Option<BlockPlan>; MAX_FEC_BLOCKS] = [const { None }; MAX_FEC_BLOCKS];
 
-			// Phase 1: ensure cached encoders and build all block ShardBuf data shards.
-			for spec in specs.into_iter().flatten() {
+			// Phase 1: ensure cached encoders and write all data shards in place.
+			for spec in specs.iter().flatten() {
 				if spec.nr_parity_shards > 0 {
 					let t_fec_encoder = trace_enabled.then(Instant::now);
 					let _ = self.get_fec_encoder(spec.nr_data_shards, spec.nr_parity_shards)?;
@@ -565,17 +549,11 @@ impl Packetizer {
 					spec.nr_parity_shards
 				);
 
-				let total_shards = spec.total_shards();
-				let t_alloc = trace_enabled.then(Instant::now);
-				let mut shard_buf = ShardBuf::new(total_shards, requested_shard_size, prefix_size);
-				if let Some(t) = t_alloc {
-					total_alloc_us += t.elapsed().as_micros();
-				}
-
+				let mut shard_buf = all_shards.block_mut(spec.shard_offset, spec.total_shards(), prefix_size);
 				let t_data_write = trace_enabled.then(Instant::now);
 				write_data_shards(
 					&mut shard_buf,
-					&spec,
+					spec,
 					last_block_index,
 					extra_flags,
 					record_starts,
@@ -589,20 +567,19 @@ impl Packetizer {
 				if let Some(t) = t_data_write {
 					total_data_write_us += t.elapsed().as_micros();
 				}
-
-				plans[spec.block_index] = Some(BlockPlan { spec, shard_buf });
 			}
 
 			// Phase 2: run FEC encodes back to back across all parity-bearing blocks.
-			for plan in plans.iter_mut().flatten() {
-				if plan.spec.nr_parity_shards == 0 {
+			for spec in specs.iter().flatten() {
+				if spec.nr_parity_shards == 0 {
 					continue;
 				}
 				let encoder = self
 					.fec_encoders
-					.get(&(plan.spec.nr_data_shards, plan.spec.nr_parity_shards))
+					.get(&(spec.nr_data_shards, spec.nr_parity_shards))
 					.expect("FEC encoder cached in phase 1");
-				let mut fec_slices = plan.shard_buf.as_fec_slices();
+				let mut shard_buf = all_shards.block_mut(spec.shard_offset, spec.total_shards(), prefix_size);
+				let mut fec_slices = shard_buf.as_fec_slices();
 
 				let t_fec_compute = trace_enabled.then(Instant::now);
 				encoder
@@ -613,32 +590,27 @@ impl Packetizer {
 				}
 			}
 
-			// Phase 3: patch parity headers, encrypt shards in monotonic IV order, and extend ShardBatch.
-			for mut plan in plans.into_iter().flatten() {
-				if plan.spec.nr_parity_shards > 0 {
+			// Phase 3: patch parity headers and encrypt shards in monotonic IV order.
+			for spec in specs.iter().flatten() {
+				let total_shards = spec.total_shards();
+				let mut shard_buf = all_shards.block_mut(spec.shard_offset, total_shards, prefix_size);
+				if spec.nr_parity_shards > 0 {
 					let t_fec_headers = trace_enabled.then(Instant::now);
-					patch_parity_headers(&mut plan.shard_buf, &plan.spec, last_block_index, frame_number);
+					patch_parity_headers(&mut shard_buf, spec, last_block_index, frame_number);
 					if let Some(t) = t_fec_headers {
 						total_fec_headers_us += t.elapsed().as_micros();
 					}
 				}
 
-				self.encrypt(&mut plan.shard_buf, plan.spec.total_shards(), frame_number)?;
-
-				let t_extend = trace_enabled.then(Instant::now);
-				all_shards.extend(plan.shard_buf.into_batch());
-				if let Some(t) = t_extend {
-					total_extend_us += t.elapsed().as_micros();
-				}
-
-				tracing::trace!("Finished sending frame {frame_number}.");
+				self.encrypt(&mut shard_buf, total_shards, frame_number)?;
 			}
 		}
 
 		*sequence_number = next_seq;
 
+		tracing::trace!("Finished sending frame {frame_number}.");
 		tracing::trace!(
-			"Packetize breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us} fec_encoder_us={total_fec_encoder_us} fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us} extend_us={total_extend_us}",
+			"Packetize breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us} fec_encoder_us={total_fec_encoder_us} fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us}",
 		);
 
 		Ok(all_shards)
@@ -683,10 +655,13 @@ impl Packetizer {
 		let block_count = blocks.len();
 		// Moonlight's 2-bit block fields cannot count 16 blocks; the block header does.
 		let last_block_index = ((block_count - 1).min(3) as u8) << 6;
-		let mut all_shards = ShardBatch::empty();
+		let total_parity: usize = blocks.iter().map(|&(_, _, parity)| parity).sum();
+		let mut all_shards = ShardBatch::new(nr_data_shards + total_parity, prefix_size + packet_size);
+		let mut offset = 0;
 		for (block_index, &(start, data_shards, parity_shards)) in blocks.iter().enumerate() {
 			let total_shards = data_shards + parity_shards;
-			let mut shard_buf = ShardBuf::new(total_shards, packet_size, prefix_size);
+			let mut shard_buf = all_shards.block_mut(offset, total_shards, prefix_size);
+			offset += total_shards;
 			for index in 0..data_shards {
 				let offset = (start + index) * shard_size;
 				copy_header_and_data(
@@ -750,7 +725,6 @@ impl Packetizer {
 				*sequence_number += 1;
 			}
 			self.encrypt(&mut shard_buf, total_shards, frame_number)?;
-			all_shards.extend(shard_buf.into_batch());
 		}
 		Ok(all_shards)
 	}
@@ -867,6 +841,70 @@ mod tests {
 				.collect();
 			assert!(sent[VIDEO_FRAME_HEADER_SIZE..] == data[..], "{shards} data packets");
 		}
+	}
+
+	#[test]
+	fn encrypted_blocks_match_plaintext_including_parity() {
+		// Uneven blocks with different parity counts and a short final payload.
+		let mut data = frame(221);
+		data.pop();
+		let mut encrypted = packetizer();
+		encrypted.encrypt = true;
+		let plain = packetizer()
+			.packetize(&data, FrameType::Key, 0, 80, 2, 20, 7, &mut 0, 0, 0, None)
+			.unwrap();
+		let batch = encrypted
+			.packetize(&data, FrameType::Key, 0, 80, 2, 20, 7, &mut 0, 0, 0, None)
+			.unwrap();
+
+		assert_eq!(plain.shard_count(), (111 + 23) + (110 + 22));
+		assert_eq!(batch.shard_count(), plain.shard_count());
+		assert_eq!(batch.shard_size(), ENC_PREFIX_SIZE + plain.shard_size());
+		let cipher = Aead::session(Cipher::default(), &encrypted.keys_rx.borrow()).unwrap();
+		let expected = plain.as_bytes().chunks_exact(plain.shard_size());
+		let packets = batch.as_bytes().chunks_exact(batch.shard_size());
+		for (index, (packet, expected)) in packets.zip(expected).enumerate() {
+			let (prefix, ciphertext) = packet.split_at(ENC_PREFIX_SIZE);
+			assert_eq!(prefix[..8], (index as u64).to_le_bytes());
+			assert_eq!(prefix[12..16], 7u32.to_le_bytes());
+			let mut shard = ciphertext.to_vec();
+			assert!(cipher.open(
+				prefix[..12].try_into().unwrap(),
+				b"",
+				&mut shard,
+				prefix[16..].try_into().unwrap()
+			));
+			assert_eq!(shard, expected);
+		}
+	}
+
+	#[test]
+	fn gf16_blocks_follow_the_previous_blocks_parity() {
+		// 8193 data shards split into 4097 + 4096, with two parity shards per block.
+		let mut data = frame(8193);
+		data.pop();
+		let batch = packetizer()
+			.packetize_gf16(&data, FrameType::Key, 0, 88, 2, 0, 7, &mut 0, 0, 0)
+			.unwrap();
+		assert_eq!(batch.shard_count(), 8193 + 4);
+		let payload = PAYLOAD_OFFSET + gf16::BLOCK_HEADER_SIZE;
+		let mut restored = Vec::new();
+		for (i, packet) in batch.as_bytes().chunks_exact(batch.shard_size()).enumerate() {
+			let (block, index, count) = if i < 4099 { (0, i, 4097) } else { (1, i - 4099, 4096) };
+			let header = gf16::BlockHeader {
+				shard_index: index as u16,
+				data_shards: count,
+				parity_shards: 2,
+				block_index: block,
+				block_count: 2,
+			};
+			assert_eq!(packet[PAYLOAD_OFFSET..payload], header.encode());
+			if index < usize::from(count) {
+				restored.extend_from_slice(&packet[payload..]);
+			}
+		}
+		assert_eq!(&restored[VIDEO_FRAME_HEADER_SIZE..restored.len() - 1], data);
+		assert_eq!(restored.last(), Some(&0));
 	}
 
 	#[test]
