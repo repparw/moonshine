@@ -25,6 +25,31 @@ fn usable_send_buffer(reported: usize) -> usize {
 	reported / 2
 }
 
+/// Readiness-aware raw-I/O surface shared by `UdpSocket` in production and
+/// `UnixDatagram` in deterministic backpressure tests.
+trait WritableSocket {
+	async fn async_io_writable<R>(&self, f: impl FnMut() -> std::io::Result<R>) -> std::io::Result<R>;
+}
+
+impl WritableSocket for UdpSocket {
+	async fn async_io_writable<R>(&self, f: impl FnMut() -> std::io::Result<R>) -> std::io::Result<R> {
+		self.async_io(tokio::io::Interest::WRITABLE, f).await
+	}
+}
+
+/// Retry a raw non-blocking send until it completes or fails with a non-`WouldBlock` error.
+///
+/// Uses Tokio's readiness-aware raw-I/O wrapper: a GSO send can return `WouldBlock`
+/// when the socket buffer is full, and `async_io` clears stale writable readiness
+/// before waiting again. Simply awaiting `writable()` after a raw `try_send` would
+/// spin on that flag.
+async fn send_when_writable<S: WritableSocket, R>(
+	socket: &S,
+	try_send: impl FnMut() -> std::io::Result<R>,
+) -> std::io::Result<R> {
+	socket.async_io_writable(try_send).await
+}
+
 /// UDP socket for the video stream, with Generic Segmentation Offload.
 ///
 /// Wraps a `tokio::net::UdpSocket` and quinn-udp's `UdpSocketState` so shard
@@ -147,16 +172,10 @@ impl UdpGsoSocket {
 				segment_size: Some(shard_size),
 				src_ip: None,
 			};
-			// Use Tokio's readiness-aware raw-I/O wrapper: a GSO send can
-			// return WouldBlock when the socket buffer is full, and async_io
-			// clears stale writable readiness before waiting again. Simply
-			// awaiting writable() after a raw try_send would spin on that flag.
-			let result = self
-				.socket
-				.async_io(tokio::io::Interest::WRITABLE, || {
-					self.udp_state.try_send(UdpSockRef::from(&self.socket), &transmit)
-				})
-				.await;
+			let result = send_when_writable(&self.socket, || {
+				self.udp_state.try_send(UdpSockRef::from(&self.socket), &transmit)
+			})
+			.await;
 			if let Err(e) = result {
 				failed_chunks += 1;
 				tracing::debug!("GSO send failed ({e}), falling back to per-shard sends for this chunk");
@@ -186,6 +205,12 @@ mod tests {
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
 	use super::*;
+
+	impl WritableSocket for tokio::net::UnixDatagram {
+		async fn async_io_writable<R>(&self, f: impl FnMut() -> std::io::Result<R>) -> std::io::Result<R> {
+			self.async_io(tokio::io::Interest::WRITABLE, f).await
+		}
+	}
 
 	fn usable_send_buffer_size(socket: &UdpGsoSocket) -> usize {
 		usable_send_buffer(socket2::SockRef::from(&socket.socket).send_buffer_size().unwrap())
@@ -248,11 +273,11 @@ mod tests {
 		}
 	}
 
-	/// Mirrors `UdpGsoSocket::send_batch_gso`'s `async_io(Interest::WRITABLE, raw_send)` contract:
-	/// a raw send bypassing Tokio leaves `WRITABLE` readiness stale, and `async_io` must clear
-	/// that stale readiness on `WouldBlock`, park without spinning, and deliver once writable.
+	/// Verifies `send_when_writable` (the production GSO retry helper): a raw send bypassing
+	/// Tokio leaves `WRITABLE` readiness stale, and `send_when_writable` must clear that stale
+	/// readiness on `WouldBlock`, park without spinning, and deliver once writable.
 	#[tokio::test(flavor = "current_thread")]
-	async fn async_io_clears_stale_writability_waits_without_spinning_and_delivers() {
+	async fn send_when_writable_clears_stale_writability_waits_without_spinning_and_delivers() {
 		let (tx, rx) = tokio::net::UnixDatagram::pair().unwrap();
 		socket2::SockRef::from(&tx).set_send_buffer_size(4096).unwrap();
 
@@ -284,8 +309,12 @@ mod tests {
 			let would_blocks = Arc::clone(&would_blocks);
 			let payload = target_payload.clone();
 			async move {
-				tx.async_io(tokio::io::Interest::WRITABLE, || {
-					attempts.fetch_add(1, Ordering::SeqCst);
+				send_when_writable(&tx, || {
+					let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+					assert!(
+						attempt <= 64,
+						"send_when_writable spun on stale WRITABLE readiness ({attempt} attempts)"
+					);
 					let result = socket2::SockRef::from(&tx).send(&payload);
 					if matches!(&result, Err(e) if e.kind() == ErrorKind::WouldBlock) {
 						would_blocks.fetch_add(1, Ordering::SeqCst);
@@ -341,10 +370,10 @@ mod tests {
 		);
 	}
 
-	/// Verifies that a multi-packet burst sent via `async_io(Interest::WRITABLE, raw_send)`
-	/// recovers cleanly across repeated `WouldBlock` backpressure without spinning or deadlocking.
+	/// Verifies that a multi-packet burst sent via `send_when_writable` recovers cleanly
+	/// across repeated `WouldBlock` backpressure without spinning or deadlocking.
 	#[tokio::test(flavor = "current_thread")]
-	async fn async_io_delivers_multi_packet_burst_under_repeated_backpressure() {
+	async fn send_when_writable_delivers_multi_packet_burst_under_repeated_backpressure() {
 		const BURST_PACKETS: usize = 32;
 		const PACKET_SIZE: usize = 2048;
 
@@ -363,20 +392,23 @@ mod tests {
 				for seq in 0..BURST_PACKETS {
 					let mut packet = vec![(seq & 0xFF) as u8; PACKET_SIZE];
 					packet[..4].copy_from_slice(&(seq as u32).to_be_bytes());
-					let sent = tx
-						.async_io(tokio::io::Interest::WRITABLE, || {
-							attempts.fetch_add(1, Ordering::SeqCst);
-							let result = socket2::SockRef::from(&tx).send(&packet);
-							if matches!(&result, Err(e) if e.kind() == ErrorKind::WouldBlock) {
-								would_blocks.fetch_add(1, Ordering::SeqCst);
-								if let Some(signal) = first_wouldblock_tx.take() {
-									let _ = signal.send(());
-								}
+					let sent = send_when_writable(&tx, || {
+						let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+						assert!(
+							attempt <= BURST_PACKETS * 4,
+							"send_when_writable spun during burst ({attempt} attempts)"
+						);
+						let result = socket2::SockRef::from(&tx).send(&packet);
+						if matches!(&result, Err(e) if e.kind() == ErrorKind::WouldBlock) {
+							would_blocks.fetch_add(1, Ordering::SeqCst);
+							if let Some(signal) = first_wouldblock_tx.take() {
+								let _ = signal.send(());
 							}
-							result
-						})
-						.await
-						.unwrap();
+						}
+						result
+					})
+					.await
+					.unwrap();
 					assert_eq!(sent, PACKET_SIZE);
 				}
 			}
