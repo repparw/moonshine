@@ -414,7 +414,8 @@ async fn send_to_browser(
 /// Streams each block's data and parity shard slices directly over UDP GSO to
 /// a frame-pinned client address while honoring `reset_epoch` and shutdown
 /// cancellation.
-struct UdpShardSink<'a, S = UdpGsoSocket> {
+#[cfg_attr(test, allow(dead_code))]
+pub(super) struct UdpShardSink<'a, S = UdpGsoSocket> {
 	socket: &'a S,
 	client_rx: &'a mut watch::Receiver<ClientEndpoint>,
 	stop_session_manager: &'a ShutdownManager<SessionShutdownReason>,
@@ -428,6 +429,7 @@ struct UdpShardSink<'a, S = UdpGsoSocket> {
 	encrypted: bool,
 	pacer: &'a mut pacing::Pacer,
 	loss_pace: Option<u64>,
+	last_send_tx: &'a watch::Sender<tokio::time::Instant>,
 	first_send_at: Option<std::time::Instant>,
 	send_dur: std::time::Duration,
 	cancel_reason: Option<SinkCancelReason>,
@@ -435,7 +437,7 @@ struct UdpShardSink<'a, S = UdpGsoSocket> {
 
 impl<'a, S> UdpShardSink<'a, S> {
 	#[allow(clippy::too_many_arguments)]
-	fn new(
+	pub(super) fn new(
 		socket: &'a S,
 		client_rx: &'a mut watch::Receiver<ClientEndpoint>,
 		stop_session_manager: &'a ShutdownManager<SessionShutdownReason>,
@@ -445,6 +447,7 @@ impl<'a, S> UdpShardSink<'a, S> {
 		encrypted: bool,
 		pacer: &'a mut pacing::Pacer,
 		loss_pace: Option<u64>,
+		last_send_tx: &'a watch::Sender<tokio::time::Instant>,
 	) -> Self {
 		let addr = client_rx.borrow_and_update().addr;
 		Self {
@@ -458,6 +461,7 @@ impl<'a, S> UdpShardSink<'a, S> {
 			encrypted,
 			pacer,
 			loss_pace,
+			last_send_tx,
 			first_send_at: None,
 			send_dur: std::time::Duration::ZERO,
 			cancel_reason: None,
@@ -514,13 +518,16 @@ impl<S: ShardSliceSender> ShardSink for UdpShardSink<'_, S> {
 			failed_chunks = async {
 				let Some(group) = self.pacer.group(shard_size, self.loss_pace) else {
 					record(bytes);
-					return self.socket.send_slice(bytes, shard_size, addr).await;
+					let failed_chunks = self.socket.send_slice(bytes, shard_size, addr).await;
+					self.last_send_tx.send_replace(tokio::time::Instant::now());
+					return failed_chunks;
 				};
 				let mut failed_chunks = 0;
 				for group in bytes.chunks(group * shard_size) {
 					self.pacer.wait(group.len() / shard_size, shard_size).await;
 					record(group);
 					failed_chunks += self.socket.send_slice(group, shard_size, addr).await;
+					self.last_send_tx.send_replace(tokio::time::Instant::now());
 				}
 				failed_chunks
 			} => {
@@ -774,6 +781,7 @@ async fn run_packet_consumer<S: ShardSliceSender>(
 					ctx.encrypt_video,
 					&mut pacer,
 					live.loss_pace(),
+					&last_send_tx,
 				);
 				let stream_res = if ctx.fec_gf16 {
 					match packetizer.packetize_gf16(
@@ -824,7 +832,6 @@ async fn run_packet_consumer<S: ShardSliceSender>(
 				}
 				let t_sent = std::time::Instant::now();
 				if let Some(first_send_at) = udp_sink.first_send_at {
-					last_send_tx.send_replace(tokio::time::Instant::from_std(t_sent));
 					// A picture that is sent again has no capture of its own.
 					if frame_context.sequence.is_some() && live.timing.reports() {
 						live.timing.sent(
@@ -1368,6 +1375,7 @@ mod tests {
 		let mut last_send_warn = None;
 		let send_log = super::congestion::SendLog::new();
 		let mut pacer = super::pacing::Pacer::new(None, true);
+		let (last_send_tx, _last_send_rx) = watch::channel(tokio::time::Instant::now());
 		let mut sink = UdpShardSink::new(
 			&socket,
 			&mut client_rx,
@@ -1378,6 +1386,7 @@ mod tests {
 			false,
 			&mut pacer,
 			None,
+			&last_send_tx,
 		);
 
 		let result = sink.send_shards(&[0u8; 64], 64).await;
@@ -1450,6 +1459,7 @@ mod tests {
 				let mut last_send_warn = None;
 				let send_log = super::congestion::SendLog::new();
 				let mut pacer = super::pacing::Pacer::new(None, true);
+				let (last_send_tx, _last_send_rx) = watch::channel(tokio::time::Instant::now());
 				let mut sink = UdpShardSink::new(
 					&sender,
 					&mut client_rx,
@@ -1460,6 +1470,7 @@ mod tests {
 					false,
 					&mut pacer,
 					None,
+					&last_send_tx,
 				);
 				// Large enough for multiple data chunks (and parity shards) so
 				// the first `send_slice` suspends after chunk 0.
@@ -1526,6 +1537,7 @@ mod tests {
 		let mut last_send_warn = None;
 		let send_log = super::congestion::SendLog::new();
 		let mut pacer = super::pacing::Pacer::new(None, true);
+		let (last_send_tx, _last_send_rx) = watch::channel(tokio::time::Instant::now());
 		let mut sink = UdpShardSink::new(
 			&socket,
 			&mut client_rx,
@@ -1536,6 +1548,7 @@ mod tests {
 			false,
 			&mut pacer,
 			None,
+			&last_send_tx,
 		);
 
 		let result = sink.send_shards(&[0u8; 64], 64).await;
@@ -1591,6 +1604,7 @@ mod tests {
 		let mut last_send_warn = None;
 		let send_log = super::congestion::SendLog::new();
 		let mut pacer = super::pacing::Pacer::new(None, true);
+		let (last_send_tx, _last_send_rx) = watch::channel(tokio::time::Instant::now());
 		let payload = vec![0xAB; 4096];
 		let mut seq = 1u32;
 
@@ -1606,6 +1620,7 @@ mod tests {
 			false,
 			&mut pacer,
 			None,
+			&last_send_tx,
 		);
 		packetizer
 			.packetize_streaming(
@@ -1637,6 +1652,7 @@ mod tests {
 			false,
 			&mut pacer,
 			None,
+			&last_send_tx,
 		);
 		packetizer
 			.packetize_streaming(
@@ -1712,6 +1728,7 @@ mod tests {
 		let mut last_send_warn = None;
 		let send_log = super::congestion::SendLog::new();
 		let mut pacer = super::pacing::Pacer::new(None, true);
+		let (last_send_tx, _last_send_rx) = watch::channel(tokio::time::Instant::now());
 		let payload = vec![0xAB; 4096];
 		let mut seq = 1u32;
 
@@ -1728,6 +1745,7 @@ mod tests {
 				false,
 				&mut pacer,
 				None,
+				&last_send_tx,
 			),
 			client_tx: &client_tx,
 			first_addr,
@@ -1764,6 +1782,7 @@ mod tests {
 			false,
 			&mut pacer,
 			None,
+			&last_send_tx,
 		);
 		packetizer
 			.packetize_streaming(

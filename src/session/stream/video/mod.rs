@@ -1337,6 +1337,121 @@ mod tests {
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
 	}
 
+	#[tokio::test]
+	async fn keep_awake_stays_quiet_during_busy_paced_frame_and_fires_on_idle_gap() {
+		use super::packetizer::ShardSink;
+		use super::pipeline::UdpShardSink;
+
+		let socket = Arc::new(UdpGsoSocket::new("127.0.0.1", 0).await.unwrap());
+		let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let client_addr = receiver.local_addr().unwrap();
+
+		let routes = PingRoutes::new(Port::Video);
+		let address = routes.add(test_keys(), true);
+		let (client_tx, mut client_rx) = watch::channel(ClientEndpoint::default());
+		let (reset_tx, _) = broadcast::channel(1);
+		let (last_send_tx, last_send_rx) = watch::channel(tokio::time::Instant::now());
+		let start = StartSignal::new();
+		let stop = ShutdownManager::new();
+
+		spawn_handle_video_packets(
+			socket.clone(),
+			client_tx,
+			address,
+			start.waiter(),
+			reset_tx,
+			Arc::new(AtomicBool::new(false)),
+			stop.clone(),
+			watch::channel(VideoSink::GameStream).1,
+			watch::channel(Some(std::time::Duration::from_millis(5))).1,
+			last_send_rx,
+		);
+		start.trigger();
+
+		// Register the client's address so both keep-awake and UdpShardSink target `receiver`.
+		assert!(matches!(routes.route(b"PING", client_addr), Routed::Client));
+		tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.changed())
+			.await
+			.unwrap()
+			.unwrap();
+
+		// Configure a pacer that sends 1 shard (~1400 B) per ~1 ms so 16 shards take ~15 ms
+		// (> 3x the 5 ms keep-awake idle threshold) with continuous group activity.
+		let shard_size = 1400usize;
+		let shard_count = 16usize;
+		let payload = vec![0x5Au8; shard_size * shard_count];
+		let mut pacer = pacing::Pacer::new(Some(12_000_000), true);
+		let mut last_send_warn = None;
+		let send_log = congestion::SendLog::new();
+		let mut sink = UdpShardSink::new(
+			socket.as_ref(),
+			&mut client_rx,
+			&stop,
+			0,
+			&mut last_send_warn,
+			&send_log,
+			false,
+			&mut pacer,
+			None,
+			&last_send_tx,
+		);
+
+		let frame_start = std::time::Instant::now();
+		let send_task = async {
+			sink.send_shards(&payload, shard_size).await.unwrap();
+		};
+		let recv_busy = async {
+			let mut buf = [0u8; 2048];
+			let mut video_packets = 0usize;
+			let mut keep_awake_packets = 0usize;
+			while video_packets < shard_count {
+				let (len, _) = tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv_from(&mut buf))
+					.await
+					.expect("timed out waiting for paced video shards")
+					.unwrap();
+				if &buf[..len] == &keep_awake::DATAGRAM {
+					keep_awake_packets += 1;
+				} else {
+					assert_eq!(len, shard_size);
+					video_packets += 1;
+				}
+			}
+			(video_packets, keep_awake_packets)
+		};
+
+		let ((), (video_packets, busy_keep_awake)) = tokio::join!(send_task, recv_busy);
+		let busy_elapsed = frame_start.elapsed();
+		assert!(
+			busy_elapsed >= std::time::Duration::from_millis(12),
+			"paced frame should span well past the 5 ms keep-awake threshold (took {busy_elapsed:?})"
+		);
+		assert_eq!(video_packets, shard_count);
+		assert_eq!(
+			busy_keep_awake, 0,
+			"keep-awake datagrams must not fire while paced groups are actively sending"
+		);
+
+		// Now leave the stream genuinely idle and verify keep-awake datagrams fire.
+		let mut buf = [0u8; 64];
+		let mut idle_keep_awake = 0usize;
+		let idle_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(80);
+		while idle_keep_awake < 2 {
+			let remaining = idle_deadline.saturating_duration_since(tokio::time::Instant::now());
+			assert!(
+				!remaining.is_zero(),
+				"expected >= 2 keep-awake datagrams during idle gap, saw {idle_keep_awake}"
+			);
+			let (len, _) = tokio::time::timeout(remaining, receiver.recv_from(&mut buf))
+				.await
+				.expect("timed out waiting for idle keep-awake datagrams")
+				.unwrap();
+			assert_eq!(&buf[..len], &keep_awake::DATAGRAM);
+			idle_keep_awake += 1;
+		}
+
+		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
+	}
+
 	#[test]
 	fn video_bitrate_leaves_room_for_fec_audio_and_overhead() {
 		// Sunshine's numbers for 20 Mb/s, 20% FEC and high-quality stereo.
