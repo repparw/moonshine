@@ -11,8 +11,8 @@ pub(crate) const MAX_POOLED_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 /// Bounded pool of reusable contiguous shard buffers.
 ///
-/// Buffers are checked out by [`ShardBuf::from_pool`] and returned automatically
-/// when the resulting [`ShardBuf`] or [`ShardBatch`] is dropped.
+/// Buffers are checked out by [`ShardBatch::from_pool`] and returned automatically
+/// when the resulting [`ShardBatch`] is dropped.
 #[derive(Default)]
 pub(crate) struct ShardPool {
 	buffers: Mutex<Vec<Vec<u8>>>,
@@ -92,6 +92,21 @@ pub(crate) struct ShardBatch {
 }
 
 impl ShardBatch {
+	/// Check out a buffer from `pool` sized for `shard_count` shards of `shard_size` bytes each.
+	///
+	/// Reused bytes in the returned buffer may contain stale data from previous
+	/// frames; callers must overwrite all active header, padding, and payload bytes.
+	pub fn from_pool(pool: Arc<ShardPool>, shard_count: usize, shard_size: usize) -> Self {
+		let len = shard_count * shard_size;
+		let data = pool.checkout(len);
+		Self {
+			data,
+			len,
+			shard_size,
+			pool: Some(pool),
+		}
+	}
+
 	/// Create an empty batch (no allocation).
 	#[cfg(test)]
 	pub fn empty() -> Self {
@@ -117,6 +132,15 @@ impl ShardBatch {
 	pub fn shard_count(&self) -> usize {
 		self.len.checked_div(self.shard_size).unwrap_or(0)
 	}
+	/// Borrow one FEC block, including its parity slots, with block-local indices.
+	pub fn block_mut(&mut self, offset: usize, count: usize, prefix_size: usize) -> ShardBuf<'_> {
+		let stride = self.shard_size;
+		ShardBuf {
+			data: &mut self.data[..self.len][offset * stride..(offset + count) * stride],
+			stride,
+			prefix_size,
+		}
+	}
 }
 
 impl Drop for ShardBatch {
@@ -131,126 +155,39 @@ impl Drop for ShardBatch {
 /// A mutable view of equal-sized shards backed by a contiguous buffer.
 ///
 /// Used during packetization to build data shards and run FEC encoding.
-/// Can be converted into a `ShardBatch` when done.
 ///
 /// Each shard slot in the buffer has the layout:
 ///   `[prefix (prefix_size bytes)] [data (data_size bytes)]`
 ///
 /// The prefix region is reserved for per-shard metadata (e.g. encryption
 /// headers) and is **not** included in FEC encoding.
-pub(crate) struct ShardBuf {
-	data: Vec<u8>,
-	/// Active byte length (`shard_count * stride`), `<= data.len()`.
-	len: usize,
+pub(crate) struct ShardBuf<'a> {
+	data: &'a mut [u8],
 	/// Total bytes per shard slot (prefix_size + data_size).
 	stride: usize,
 	/// Bytes reserved before each shard for per-shard metadata.
 	prefix_size: usize,
-	/// Bytes of actual shard data (RTP + padding + NvVideoPacket + payload).
-	data_size: usize,
-	shard_count: usize,
-	/// Optional pool to return `data` to on drop if not converted into a [`ShardBatch`].
-	pool: Option<Arc<ShardPool>>,
 }
 
-impl ShardBuf {
-	/// Check out a buffer from `pool` sized for `shard_count` shards of `data_size`
-	/// bytes each, with `prefix_size` bytes reserved before each shard.
-	///
-	/// Reused bytes in the returned buffer may contain stale data from previous
-	/// frames; callers must overwrite all active header, padding, and payload bytes.
-	pub fn from_pool(pool: Arc<ShardPool>, shard_count: usize, data_size: usize, prefix_size: usize) -> Self {
-		let stride = prefix_size + data_size;
-		let len = shard_count * stride;
-		let data = pool.checkout(len);
-		Self {
-			data,
-			len,
-			stride,
-			prefix_size,
-			data_size,
-			shard_count,
-			pool: Some(pool),
-		}
-	}
-
+impl ShardBuf<'_> {
 	/// Returns a mutable reference to the data portion of the shard at the
 	/// given index (excludes prefix).
 	pub fn shard_mut(&mut self, index: usize) -> &mut [u8] {
-		debug_assert!(index < self.shard_count);
-		let start = index * self.stride + self.prefix_size;
-		&mut self.data[start..start + self.data_size]
+		let start = index * self.stride;
+		&mut self.data[start + self.prefix_size..start + self.stride]
 	}
 
 	/// Returns a mutable reference to the prefix portion of the shard.
 	pub fn prefix_mut(&mut self, index: usize) -> &mut [u8] {
-		debug_assert!(index < self.shard_count);
 		let start = index * self.stride;
 		&mut self.data[start..start + self.prefix_size]
 	}
 
-	/// Provide mutable shard slices for a contiguous range of shards for FEC encoding.
-	///
-	/// Returns a `Vec` of `ShardSlice` wrappers that implement
-	/// `AsRef<[u8]> + AsMut<[u8]>`, suitable for fec-rs.
-	///
-	/// Only the data portion of each shard is included; the prefix is excluded.
-	pub fn as_fec_slices_range(&mut self, start_shard: usize, count: usize) -> Vec<ShardSlice<'_>> {
-		assert!(
-			start_shard
-				.checked_add(count)
-				.is_some_and(|end| end <= self.shard_count),
-			"FEC slice range {start_shard}..+{count} out of bounds for {} shards",
-			self.shard_count
-		);
-		let prefix_size = self.prefix_size;
-		self.data[..self.len]
+	/// FEC covers the shard data only, excluding any encryption prefix.
+	pub fn as_fec_slices(&mut self) -> Vec<&mut [u8]> {
+		self.data
 			.chunks_exact_mut(self.stride)
-			.skip(start_shard)
-			.take(count)
-			.map(|chunk| ShardSlice(&mut chunk[prefix_size..]))
+			.map(|slot| &mut slot[self.prefix_size..])
 			.collect()
-	}
-
-	/// Convert into a ShardBatch for sending over the channel.
-	///
-	/// The batch shard size equals the full stride (prefix + data) so that
-	/// both regions are transmitted in a single UDP send.
-	pub fn into_batch(mut self) -> ShardBatch {
-		let data = std::mem::take(&mut self.data);
-		let pool = self.pool.take();
-		ShardBatch {
-			data,
-			len: self.len,
-			shard_size: self.stride,
-			pool,
-		}
-	}
-}
-
-impl Drop for ShardBuf {
-	fn drop(&mut self) {
-		if let Some(pool) = self.pool.take() {
-			let data = std::mem::take(&mut self.data);
-			pool.checkin(data);
-		}
-	}
-}
-
-/// A mutable reference to one shard within a `ShardBuf`.
-///
-/// Implements `AsRef<[u8]> + AsMut<[u8]>` so it can be used with
-/// fec-rs's `encode()` method.
-pub(crate) struct ShardSlice<'a>(&'a mut [u8]);
-
-impl AsRef<[u8]> for ShardSlice<'_> {
-	fn as_ref(&self) -> &[u8] {
-		self.0
-	}
-}
-
-impl AsMut<[u8]> for ShardSlice<'_> {
-	fn as_mut(&mut self) -> &mut [u8] {
-		self.0
 	}
 }
