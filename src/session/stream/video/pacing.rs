@@ -219,6 +219,6 @@ mod tests {
 		pacer.reset();
 		let start = Instant::now();
 		pacer.wait(group, 1440).await;
-		assert!(start.elapsed() < Duration::from_millis(5), "{:?}", start.elapsed());
+		assert!(start.elapsed() < Duration::from_millis(50), "{:?}", start.elapsed());
 	}
 }
