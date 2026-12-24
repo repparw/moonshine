@@ -85,6 +85,11 @@ impl Pacer {
 		at
 	}
 
+	/// Clear any future pacing debt, e.g. after a stream reset or client resume.
+	pub fn reset(&mut self) {
+		self.free_at = Instant::now();
+	}
+
 	/// Wait until `count` packets of `size` bytes may leave.
 	pub async fn wait(&mut self, count: usize, size: usize) {
 		let now = Instant::now();
@@ -189,5 +194,31 @@ mod tests {
 		let now = Instant::now() + Duration::from_millis(50);
 		assert_eq!(pacer.reserve(group, 1440, now), now);
 		assert!(pacer.reserve(group, 1440, now) > now);
+	}
+
+	#[tokio::test]
+	async fn reset_clears_future_pacing_debt() {
+		let mut pacer = Pacer::new(Some(100_000_000), true);
+		let group = pacer.group(1440, None).unwrap();
+		let now = Instant::now();
+		// Accumulate ~100 ms of future pacing debt.
+		for _ in 0..100 {
+			pacer.reserve(group, 1440, now);
+		}
+		assert!(pacer.free_at > now + Duration::from_millis(50));
+
+		pacer.reset();
+		let after = Instant::now();
+		assert!(pacer.free_at <= after);
+		assert_eq!(pacer.reserve(group, 1440, after), after);
+
+		// Reset again and verify wait() completes immediately instead of sleeping.
+		for _ in 0..100 {
+			pacer.reserve(group, 1440, after);
+		}
+		pacer.reset();
+		let start = Instant::now();
+		pacer.wait(group, 1440).await;
+		assert!(start.elapsed() < Duration::from_millis(5), "{:?}", start.elapsed());
 	}
 }
