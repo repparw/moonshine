@@ -4,7 +4,7 @@
 use std::ops::ControlFlow;
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
@@ -18,8 +18,8 @@ use super::encoder::StreamEncoder;
 use super::light::{Light, LightMeter, LightSource};
 use super::slow_game::SlowGame;
 use super::{
-	ConsumerMessage, FrameContext, MAX_FRAMES_IN_FLIGHT, PacketBatch, VideoPipelineInner, always_hdr,
-	drm_fourcc_to_input, dynamic_hdr, fence, frame_colors, injects_hdr, is_hdr, session_colors,
+	ConsumerMessage, FrameContext, MAX_FRAMES_IN_FLIGHT, VideoPipelineInner, always_hdr, drm_fourcc_to_input,
+	dynamic_hdr, fence, frame_colors, injects_hdr, is_hdr, session_colors,
 };
 use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeState, color_space, hdr_metadata};
 use crate::session::manager::SessionShutdownReason;
@@ -43,13 +43,15 @@ pub(super) struct Requests {
 /// Where the submitted frames go: to the packet consumer.
 pub(super) struct EncodedFrames {
 	pub messages: mpsc::Sender<ConsumerMessage>,
-	/// The frames submitted but not yet taken by the network sender, for the drop gate (see
-	/// [`MAX_FRAMES_IN_FLIGHT`]). A frame's slot is released when the sender takes its batch, or
-	/// when the consumer drops it.
+	/// The frames submitted and not yet taken for packetization/sending, for the drop gate (see
+	/// [`MAX_FRAMES_IN_FLIGHT`]). A frame's slot is released when the consumer takes the resolved
+	/// frame to packetize and send it (or drops it earlier on failure), matching upstream's
+	/// dequeue-release admission policy.
 	pub in_flight: Arc<AtomicUsize>,
-	/// Lets the drop warning tell a backed-up send queue (network) from frames still encoding
-	/// (GPU). Weak, so it doesn't keep the channel open.
-	pub send_queue: mpsc::WeakSender<PacketBatch>,
+	/// Set while the consumer is packetizing/FEC-encoding and streaming a frame over UDP or
+	/// awaiting browser sink backpressure, so the drop warning can distinguish post-encode
+	/// packetize/send backpressure from frames still encoding on the GPU.
+	pub packetizing_or_sending: Arc<AtomicBool>,
 	/// The light of the newest picture that was measured.
 	pub light: watch::Sender<Option<Light>>,
 }
@@ -546,14 +548,10 @@ impl<'a> EncodeLoop<'a> {
 			.last_drop_warning
 			.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
 		{
-			// Batches waiting for the sender hold slots only until it takes them, so any queued
-			// batch means the socket isn't draining.
-			let queued = (self.encoded.send_queue.upgrade()).map_or(0, |tx| tx.max_capacity() - tx.capacity());
-			if queued > 0 {
+			if self.encoded.packetizing_or_sending.load(Ordering::Relaxed) {
 				tracing::warn!(
-					queued,
-					"Video send backpressure: the network isn't keeping up; dropping captured frames before encode to \
-					 stay realtime."
+					"Video consumer backpressure: packetization/FEC or sending isn't keeping up; dropping captured \
+					 frames before encode to stay realtime."
 				);
 			} else {
 				tracing::warn!(

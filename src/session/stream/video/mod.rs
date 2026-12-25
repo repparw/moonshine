@@ -38,7 +38,15 @@ pub use crate::session::compositor::frame::FrameColorSpace;
 use gso_socket::UdpGsoSocket;
 use live::LiveVideo;
 pub(crate) use pipeline::KcmpProbe;
-use pipeline::{BatchPayload, MAX_FRAMES_IN_FLIGHT, PacketBatch, VideoPipeline};
+use pipeline::VideoPipeline;
+
+/// Active GameStream UDP client endpoint and reset epoch published by the PING
+/// handler to the streaming video packet consumer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClientEndpoint {
+	pub addr: Option<std::net::SocketAddr>,
+	pub reset_epoch: u32,
+}
 
 /// An encoded frame for a sink that does its own framing (the browser).
 #[derive(Debug)]
@@ -976,11 +984,9 @@ impl VideoPort {
 		let (reset_tx, _reset_rx) = broadcast::channel(1);
 		let resume_pending = Arc::new(AtomicBool::new(false));
 
-		// Packet channel. Each queued batch holds its frame's in-flight slot, so the
-		// channel never holds more than the in-flight limit.
-		let (packet_tx, packet_rx) = mpsc::channel::<PacketBatch>(MAX_FRAMES_IN_FLIGHT);
-
+		let (client_tx, client_rx) = watch::channel(ClientEndpoint::default());
 		let (sink_tx, sink_rx) = watch::channel(VideoSink::GameStream);
+		let (last_send_tx, last_send_rx) = watch::channel(tokio::time::Instant::now());
 
 		let (rate_tx, rate_rx) = mpsc::unbounded_channel();
 		let send_log = Arc::new(congestion::SendLog::new());
@@ -1005,23 +1011,21 @@ impl VideoPort {
 		};
 
 		let address = self.routes.add(keys_rx.clone(), owner);
+		// PyroWave has a pace of its own.
+		let pacer = pacing::Pacer::new(context.pace, context.video_format != VideoFormat::PyroWave);
 
-		// Spawn packet handler — gated behind start.
+		// Spawn packet handler (PING + sink-reset + keep-awake watcher) — gated behind start.
 		spawn_handle_video_packets(
-			packet_rx,
-			socket,
+			socket.clone(),
+			client_tx,
 			address,
 			start.waiter(),
 			reset_tx.clone(),
 			resume_pending.clone(),
 			stop.clone(),
 			sink_rx.clone(),
-			send_log.clone(),
-			live.clone(),
-			context.encrypt_video,
 			keep_awake_rx,
-			// PyroWave has a pace of its own.
-			pacing::Pacer::new(context.pace, context.video_format != VideoFormat::PyroWave),
+			last_send_rx,
 		);
 
 		// Spawn pipeline thread — gated behind start.
@@ -1032,7 +1036,11 @@ impl VideoPort {
 			context,
 			live.clone(),
 			keys_rx,
-			packet_tx,
+			socket,
+			client_rx,
+			send_log.clone(),
+			last_send_tx,
+			pacer,
 			idr_tx.clone(),
 			idr_tx.subscribe(),
 			reference_tx.subscribe(),
@@ -1094,19 +1102,16 @@ fn spawn_video_port(socket: Arc<UdpGsoSocket>, routes: PingRoutes, stop: Shutdow
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_handle_video_packets(
-	mut packet_rx: mpsc::Receiver<PacketBatch>,
 	socket: Arc<UdpGsoSocket>,
+	client_tx: watch::Sender<ClientEndpoint>,
 	mut address: ClientAddress,
 	mut start: StartWaiter,
 	reset_tx: broadcast::Sender<u32>,
 	resume_pending: Arc<AtomicBool>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	mut sink: watch::Receiver<VideoSink>,
-	send_log: Arc<congestion::SendLog>,
-	live: Arc<LiveVideo>,
-	encrypted: bool,
 	mut keep_awake: watch::Receiver<Option<std::time::Duration>>,
-	mut pacer: pacing::Pacer,
+	last_send_rx: watch::Receiver<tokio::time::Instant>,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop_session_manager).await {
@@ -1115,10 +1120,11 @@ fn spawn_handle_video_packets(
 
 		// A PING may have come before the start.
 		let mut client_address = address.current();
-		// Epoch of the last reset fired; batches packetized before it carry old counters.
+		if let Some(addr) = client_address {
+			client_tx.send_modify(|ep| ep.addr = Some(addr));
+		}
+		// Epoch of the last reset fired; frames packetized before it carry old counters.
 		let mut reset_epoch = 0u32;
-		// Rate-limits the GSO-fallback warning.
-		let mut last_send_warn: Option<std::time::Instant> = None;
 
 		// Trigger session shutdown if we exit unexpectedly.
 		let _stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::VideoPacketHandlerStopped);
@@ -1126,7 +1132,7 @@ fn spawn_handle_video_packets(
 
 		let mut sink_open = true;
 		// When the last datagram went to the client, for the keep-awake datagrams.
-		let mut last_send = tokio::time::Instant::now();
+		let mut last_send = *last_send_rx.borrow();
 		if let Some(gap) = *keep_awake.borrow() {
 			tracing::info!(
 				"Filling video gaps of {} ms with keep-awake datagrams.",
@@ -1139,10 +1145,17 @@ fn spawn_handle_video_packets(
 				.filter(|_| client_address.is_some() && matches!(*sink.borrow(), VideoSink::GameStream));
 			tokio::select! {
 				_ = tokio::time::sleep_until(last_send + fill.unwrap_or_default()), if fill.is_some() => {
-					if let Some(addr) = client_address {
-						socket.try_send_to(&keep_awake::DATAGRAM, addr);
+					let gap = fill.unwrap_or_default();
+					let now = tokio::time::Instant::now();
+					let observed = (*last_send_rx.borrow()).max(last_send);
+					if now.saturating_duration_since(observed) >= gap {
+						if let Some(addr) = client_address {
+							socket.try_send_to(&keep_awake::DATAGRAM, addr);
+						}
+						last_send = now;
+					} else {
+						last_send = observed;
 					}
-					last_send = tokio::time::Instant::now();
 				},
 				// A change of the gap: the next turn waits for it.
 				Ok(()) = keep_awake.changed() => {},
@@ -1152,102 +1165,11 @@ fn spawn_handle_video_packets(
 						continue;
 					}
 					// A browser has no PING to wait for: reset the stream now, so its first
-					// frame is a key frame.
+					// frame is a key frame and any in-flight GameStream send is cancelled.
 					if matches!(*sink.borrow_and_update(), VideoSink::Browser(_)) {
 						reset_epoch += 1;
+						client_tx.send_modify(|ep| ep.reset_epoch = reset_epoch);
 						let _ = reset_tx.send(reset_epoch);
-					}
-				},
-				batch = stop_session_manager.wrap_cancel(packet_rx.recv()) => {
-					match batch {
-						Ok(Some(batch)) => {
-							// Taking the batch frees its frame's in-flight slot, so a slow
-							// send doesn't hold back encoding; a stall still fills the
-							// slots with the batches queued behind it.
-							let (epoch, payload, encoded) = batch.into_parts();
-							// Frames from before a reset would reach the new client with old
-							// frame numbers, making it drop the reset frames as stale.
-							if epoch < reset_epoch {
-								continue;
-							}
-							let shards = match payload {
-								BatchPayload::Shards(shards) => shards,
-								BatchPayload::Encoded(frame) => {
-									let browser = match &*sink.borrow() {
-										VideoSink::Browser(browser) => browser.clone(),
-										VideoSink::GameStream => continue,
-									};
-									// Waiting here is the backpressure: the batches queue behind
-									// this one and the pipeline drops new captures.
-									match stop_session_manager.wrap_cancel(browser.send(frame)).await {
-										Ok(_) => continue,
-										Err(_) => break,
-									}
-								},
-							};
-							if !matches!(*sink.borrow(), VideoSink::GameStream) {
-								continue;
-							}
-							if let Some(addr) = client_address {
-								if shards.shard_count() == 0 {
-									continue;
-								}
-
-								// The send time of each datagram, for the client's arrival reports.
-								// Taken before the send, so a full socket buffer counts as a queue.
-								let now = std::time::Instant::now();
-								let shard_size = shards.shard_size();
-								let record = |bytes: &[u8]| {
-									let now = std::time::Instant::now();
-									for shard in bytes.chunks(shard_size) {
-										if let Some(id) = congestion::SendLog::packet_id(shard, encrypted) {
-											send_log.record(id, shard.len(), now);
-										}
-									}
-								};
-
-								// Sends are wrapped in wrap_cancel so a socket that
-								// stops draining cannot block session shutdown.
-								let sent = stop_session_manager
-									.wrap_cancel(async {
-										let Some(group) = pacer.group(shard_size, live.loss_pace()) else {
-											record(shards.as_bytes());
-											return socket.send_batch(&shards, addr).await;
-										};
-										let mut failed_chunks = 0;
-										for group in shards.as_bytes().chunks(group * shard_size) {
-											pacer.wait(group.len() / shard_size, shard_size).await;
-											record(group);
-											failed_chunks += socket.send_part(group, shard_size, addr).await;
-										}
-										failed_chunks
-									})
-									.await;
-								last_send = tokio::time::Instant::now();
-								match sent {
-									Ok(failed_chunks) => {
-										if let Some(encoded) = encoded {
-											live.timing.sent(encoded, now, last_send.into_std());
-										}
-										if failed_chunks > 0
-											&& last_send_warn
-												.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
-										{
-											tracing::warn!(
-												"GSO send failed for {failed_chunks} chunk(s), sent per-shard instead"
-											);
-											last_send_warn = Some(std::time::Instant::now());
-										}
-									},
-									Err(_) => break,
-								}
-							}
-						},
-						Ok(None) => {
-							tracing::debug!("Video packet channel closed.");
-							break;
-						},
-						Err(_) => break,
 					}
 				},
 
@@ -1262,7 +1184,20 @@ fn spawn_handle_video_packets(
 					if resume_pending.swap(false, Ordering::Relaxed) {
 						tracing::info!("Resumed client address is {ping_address}, resetting video stream.");
 						reset_epoch += 1;
+						client_tx.send_replace(ClientEndpoint {
+							addr: Some(ping_address),
+							reset_epoch,
+						});
 						let _ = reset_tx.send(reset_epoch);
+					} else {
+						client_tx.send_if_modified(|ep| {
+							if ep.addr != Some(ping_address) {
+								ep.addr = Some(ping_address);
+								true
+							} else {
+								false
+							}
+						});
 					}
 				},
 			}
@@ -1282,77 +1217,239 @@ mod tests {
 
 	#[tokio::test]
 	async fn shutdown_before_start_releases_packet_handler() {
-		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
-		let (packet_tx, packet_rx) = mpsc::channel(1);
+		let socket = Arc::new(UdpGsoSocket::new("127.0.0.1", 0).await.unwrap());
+		let (client_tx, mut client_rx) = watch::channel(ClientEndpoint::default());
 		let (reset_tx, _) = broadcast::channel(1);
 		let start = StartSignal::new();
 		let stop = ShutdownManager::new();
 		spawn_handle_video_packets(
-			packet_rx,
-			Arc::new(socket),
+			socket.clone(),
+			client_tx,
 			PingRoutes::new(Port::Video).add(test_keys(), true),
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
-			Arc::new(congestion::SendLog::new()),
-			Default::default(),
-			false,
 			watch::channel(None).1,
-			pacing::Pacer::new(None, true),
+			watch::channel(tokio::time::Instant::now()).1,
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
-		tokio::time::timeout(std::time::Duration::from_secs(1), packet_tx.closed())
-			.await
-			.expect("packet handler kept its socket after shutdown");
+		tokio::time::timeout(std::time::Duration::from_secs(1), async {
+			assert!(client_rx.changed().await.is_err());
+		})
+		.await
+		.expect("packet handler kept its socket after shutdown");
+		assert_eq!(Arc::strong_count(&socket), 1);
 	}
 
 	#[tokio::test]
-	async fn stalled_sender_fills_in_flight_slots() {
-		use std::sync::atomic::AtomicUsize;
-
-		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
-		let (packet_tx, packet_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT);
-		let (reset_tx, _) = broadcast::channel(1);
+	async fn ping_publishes_client_address_and_resume_reset_epoch() {
+		let socket = Arc::new(UdpGsoSocket::new("127.0.0.1", 0).await.unwrap());
+		let routes = PingRoutes::new(Port::Video);
+		let address = routes.add(test_keys(), true);
+		let (client_tx, mut client_rx) = watch::channel(ClientEndpoint::default());
+		let (reset_tx, mut reset_rx) = broadcast::channel(1);
+		let resume_pending = Arc::new(AtomicBool::new(false));
 		let start = StartSignal::new();
 		let stop = ShutdownManager::new();
-		// Until started, the sender doesn't drain the channel, like a stalled socket.
 		spawn_handle_video_packets(
-			packet_rx,
-			Arc::new(socket),
+			socket,
+			client_tx,
+			address,
+			start.waiter(),
+			reset_tx,
+			resume_pending.clone(),
+			stop.clone(),
+			watch::channel(VideoSink::GameStream).1,
+			watch::channel(None).1,
+			watch::channel(tokio::time::Instant::now()).1,
+		);
+		start.trigger();
+
+		let client_addr: std::net::SocketAddr = "127.0.0.1:47998".parse().unwrap();
+		assert!(matches!(routes.route(b"PING", client_addr), Routed::Client));
+
+		tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.changed())
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			*client_rx.borrow(),
+			ClientEndpoint {
+				addr: Some(client_addr),
+				reset_epoch: 0,
+			}
+		);
+
+		resume_pending.store(true, Ordering::Relaxed);
+		assert!(matches!(routes.route(b"PING", client_addr), Routed::Client));
+
+		tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.changed())
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			*client_rx.borrow(),
+			ClientEndpoint {
+				addr: Some(client_addr),
+				reset_epoch: 1,
+			}
+		);
+		assert_eq!(reset_rx.try_recv().unwrap(), 1);
+
+		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
+	}
+
+	#[tokio::test]
+	async fn browser_sink_switch_advances_reset_epoch_and_notifies_pipeline() {
+		let socket = Arc::new(UdpGsoSocket::new("127.0.0.1", 0).await.unwrap());
+		let (client_tx, mut client_rx) = watch::channel(ClientEndpoint::default());
+		let (reset_tx, mut reset_rx) = broadcast::channel(1);
+		let (sink_tx, sink_rx) = watch::channel(VideoSink::GameStream);
+		let start = StartSignal::new();
+		let stop = ShutdownManager::new();
+		spawn_handle_video_packets(
+			socket,
+			client_tx,
 			PingRoutes::new(Port::Video).add(test_keys(), true),
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
 			stop.clone(),
-			watch::channel(VideoSink::GameStream).1,
-			Arc::new(congestion::SendLog::new()),
-			Default::default(),
-			false,
+			sink_rx,
 			watch::channel(None).1,
-			pacing::Pacer::new(None, true),
+			watch::channel(tokio::time::Instant::now()).1,
+		);
+		start.trigger();
+
+		let (browser_tx, _browser_rx) = mpsc::channel(2);
+		sink_tx.send_replace(VideoSink::Browser(browser_tx));
+
+		tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.changed())
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(client_rx.borrow().reset_epoch, 1);
+		assert_eq!(reset_rx.try_recv().unwrap(), 1);
+
+		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
+	}
+
+	#[tokio::test]
+	async fn keep_awake_stays_quiet_during_busy_paced_frame_and_fires_on_idle_gap() {
+		use super::packetizer::ShardSink;
+		use super::pipeline::UdpShardSink;
+
+		let socket = Arc::new(UdpGsoSocket::new("127.0.0.1", 0).await.unwrap());
+		let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let client_addr = receiver.local_addr().unwrap();
+
+		let routes = PingRoutes::new(Port::Video);
+		let address = routes.add(test_keys(), true);
+		let (client_tx, mut client_rx) = watch::channel(ClientEndpoint::default());
+		let (reset_tx, _) = broadcast::channel(1);
+		let (last_send_tx, last_send_rx) = watch::channel(tokio::time::Instant::now());
+		let start = StartSignal::new();
+		let stop = ShutdownManager::new();
+
+		spawn_handle_video_packets(
+			socket.clone(),
+			client_tx,
+			address,
+			start.waiter(),
+			reset_tx,
+			Arc::new(AtomicBool::new(false)),
+			stop.clone(),
+			watch::channel(VideoSink::GameStream).1,
+			watch::channel(Some(std::time::Duration::from_millis(5))).1,
+			last_send_rx,
+		);
+		start.trigger();
+
+		// Register the client's address so both keep-awake and UdpShardSink target `receiver`.
+		assert!(matches!(routes.route(b"PING", client_addr), Routed::Client));
+		tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.changed())
+			.await
+			.unwrap()
+			.unwrap();
+
+		// Configure a pacer that sends 1 shard (~1400 B) per ~1 ms so 16 shards take ~15 ms
+		// (> 3x the 5 ms keep-awake idle threshold) with continuous group activity.
+		let shard_size = 1400usize;
+		let shard_count = 16usize;
+		let payload = vec![0x5Au8; shard_size * shard_count];
+		let mut pacer = pacing::Pacer::new(Some(12_000_000), true);
+		let mut last_send_warn = None;
+		let send_log = congestion::SendLog::new();
+		let mut sink = UdpShardSink::new(
+			socket.as_ref(),
+			&mut client_rx,
+			&stop,
+			0,
+			&mut last_send_warn,
+			&send_log,
+			false,
+			&mut pacer,
+			None,
+			&last_send_tx,
 		);
 
-		let in_flight = Arc::new(AtomicUsize::new(0));
-		for _ in 0..MAX_FRAMES_IN_FLIGHT {
-			packet_tx.try_send(PacketBatch::holding_slot(&in_flight)).unwrap();
-		}
-		// Queued frames keep their slots, so the encoding thread's gate closes and
-		// it drops captures instead of the queue growing.
-		assert_eq!(in_flight.load(Ordering::Relaxed), MAX_FRAMES_IN_FLIGHT);
-		assert_eq!(packet_tx.capacity(), 0);
-
-		// Once the sender drains the queue, the slots free up.
-		start.trigger();
-		tokio::time::timeout(std::time::Duration::from_secs(1), async {
-			while in_flight.load(Ordering::Relaxed) > 0 {
-				tokio::task::yield_now().await;
+		let frame_start = std::time::Instant::now();
+		let send_task = async {
+			sink.send_shards(&payload, shard_size).await.unwrap();
+		};
+		let recv_busy = async {
+			let mut buf = [0u8; 2048];
+			let mut video_packets = 0usize;
+			let mut keep_awake_packets = 0usize;
+			while video_packets < shard_count {
+				let (len, _) = tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv_from(&mut buf))
+					.await
+					.expect("timed out waiting for paced video shards")
+					.unwrap();
+				if &buf[..len] == &keep_awake::DATAGRAM {
+					keep_awake_packets += 1;
+				} else {
+					assert_eq!(len, shard_size);
+					video_packets += 1;
+				}
 			}
-		})
-		.await
-		.expect("sender kept in-flight slots after taking their batches");
+			(video_packets, keep_awake_packets)
+		};
+
+		let ((), (video_packets, busy_keep_awake)) = tokio::join!(send_task, recv_busy);
+		let busy_elapsed = frame_start.elapsed();
+		assert!(
+			busy_elapsed >= std::time::Duration::from_millis(12),
+			"paced frame should span well past the 5 ms keep-awake threshold (took {busy_elapsed:?})"
+		);
+		assert_eq!(video_packets, shard_count);
+		assert_eq!(
+			busy_keep_awake, 0,
+			"keep-awake datagrams must not fire while paced groups are actively sending"
+		);
+
+		// Now leave the stream genuinely idle and verify keep-awake datagrams fire.
+		let mut buf = [0u8; 64];
+		let mut idle_keep_awake = 0usize;
+		let idle_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(80);
+		while idle_keep_awake < 2 {
+			let remaining = idle_deadline.saturating_duration_since(tokio::time::Instant::now());
+			assert!(
+				!remaining.is_zero(),
+				"expected >= 2 keep-awake datagrams during idle gap, saw {idle_keep_awake}"
+			);
+			let (len, _) = tokio::time::timeout(remaining, receiver.recv_from(&mut buf))
+				.await
+				.expect("timed out waiting for idle keep-awake datagrams")
+				.unwrap();
+			assert_eq!(&buf[..len], &keep_awake::DATAGRAM);
+			idle_keep_awake += 1;
+		}
+
+		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
 	}
 
 	#[test]
