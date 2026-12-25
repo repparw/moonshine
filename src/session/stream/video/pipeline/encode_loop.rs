@@ -43,9 +43,10 @@ pub(super) struct Requests {
 /// Where the submitted frames go: to the packet consumer.
 pub(super) struct EncodedFrames {
 	pub messages: mpsc::Sender<ConsumerMessage>,
-	/// The frames submitted and not yet finished sending, for the drop gate (see
-	/// [`MAX_FRAMES_IN_FLIGHT`]). A frame's slot is released when the consumer finishes its
-	/// final UDP GSO or browser sink send, or cancels/drops it.
+	/// The frames submitted and not yet taken for packetization/sending, for the drop gate (see
+	/// [`MAX_FRAMES_IN_FLIGHT`]). A frame's slot is released when the consumer takes the resolved
+	/// frame to packetize and send it (or drops it earlier on failure), matching upstream's
+	/// dequeue-release admission policy.
 	pub in_flight: Arc<AtomicUsize>,
 	/// Set while the consumer is packetizing/FEC-encoding and streaming a frame over UDP or
 	/// awaiting browser sink backpressure, so the drop warning can distinguish post-encode

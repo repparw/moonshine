@@ -69,10 +69,14 @@ use pixelforge::{
 /// GPU fed plus one slot of slack, bounding added latency to ~3 frames.
 ///
 /// This bounds queueing inside the application only. A frame leaves the count
-/// when the consumer finishes its final UDP GSO or browser sink send (or
-/// cancels/drops the frame), so data already accepted by the kernel socket send
-/// buffer isn't counted here; the socket's share is bounded by its send buffer
-/// (see `VideoStreamConfig::send_buffer_size`).
+/// when the consumer takes the resolved frame to packetize and send it (or
+/// drops it earlier on encode failure), matching upstream's dequeue-release
+/// admission policy so an isolated large send on a healthy link does not count
+/// against the 3-frame budget; a sustained stall still closes the gate because
+/// subsequent frames queued behind the stuck send keep their slots. Data
+/// already accepted by the kernel socket send buffer isn't counted here; the
+/// socket's share is bounded by its send buffer (see
+/// `VideoStreamConfig::send_buffer_size`).
 pub(super) const MAX_FRAMES_IN_FLIGHT: usize = 3;
 
 /// Map a DRM fourcc format code to the corresponding pixelforge RgbFormat
@@ -567,10 +571,12 @@ impl<S: ShardSliceSender> ShardSink for UdpShardSink<'_, S> {
 /// the encoding thread's next loop iteration. Pairing is implicit — each message
 /// carries both the context and the future for the same frame.
 ///
-/// `in_flight` counts frames submitted and not yet finished sending; each
-/// frame's [`InFlightGuard`] stays held until the final GSO send or browser
-/// sink send finishes (or until a reset or shutdown cancels the frame), which
-/// is the signal the encoding thread's drop-to-catch-up gate reads.
+/// `in_flight` counts frames submitted and not yet taken for packetization and
+/// sending; each frame's [`InFlightGuard`] is released once the consumer
+/// resolves the encoded frame and starts sending it (or earlier if it fails),
+/// matching upstream's dequeue-release admission policy. A stalled send still
+/// closes the encoding thread's drop-to-catch-up gate because frames queued
+/// behind it in `ctx_rx` retain their slots.
 #[allow(clippy::too_many_arguments)]
 async fn run_packet_consumer<S: ShardSliceSender>(
 	mut ctx_rx: mpsc::Receiver<ConsumerMessage>,
@@ -619,8 +625,9 @@ async fn run_packet_consumer<S: ShardSliceSender>(
 			ConsumerMessage::Frame(frame_context, future) => (frame_context, future),
 		};
 
-		// This frame stays in flight until its final GSO or browser sink send
-		// finishes (or until reset, shutdown, or an error cancels it).
+		// This frame stays in flight until the consumer resolves it and begins
+		// packetizing/sending (or drops it on an early `continue`), matching
+		// upstream's dequeue-release admission policy.
 		let in_flight_slot = InFlightGuard(in_flight.clone());
 
 		let t_wait_started = std::time::Instant::now();
@@ -714,6 +721,13 @@ async fn run_packet_consumer<S: ShardSliceSender>(
 		} else {
 			0
 		};
+
+		// Release the in-flight slot before packetizing/sending (matching upstream's
+		// dequeue-release admission policy) so an isolated slow send on a healthy
+		// link does not count against the 3-frame budget. A sustained stall still
+		// closes the gate because subsequent frames queued in `ctx_rx` keep their
+		// slots until dequeued here.
+		drop(in_flight_slot);
 
 		// A browser frames the stream itself, so it gets the encoded frame as it is.
 		let current_sink = sink.borrow().clone();
@@ -854,7 +868,6 @@ async fn run_packet_consumer<S: ShardSliceSender>(
 			},
 		};
 
-		drop(in_flight_slot);
 		let total = t_sent.duration_since(frame_context.created_at);
 
 		// Warn on spike frames (total > frame interval) so they stand out.
@@ -1834,7 +1847,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn consumer_holds_in_flight_slot_under_final_send_backpressure_until_completion_or_cancel() {
+	async fn consumer_releases_in_flight_slot_before_send_and_queues_behind_stalled_send() {
 		use super::{
 			ClientEndpoint, MAX_FRAMES_IN_FLIGHT, Packetizer, ShardSliceSender, StatsSender, VideoSink,
 			VideoStreamConfig, VideoStreamContext, run_packet_consumer,
@@ -1915,8 +1928,10 @@ mod tests {
 			)
 		};
 
-		// Case 1: stall the final parity send of frame 1 through the real consumer,
-		// fill up to MAX_FRAMES_IN_FLIGHT, and verify slots release after completion.
+		// Case 1: stall the final parity send of frame 1 through the real consumer.
+		// Frame 1 has already released its slot before sending (matching upstream's
+		// dequeue-release policy), while up to MAX_FRAMES_IN_FLIGHT queued frames
+		// behind it hold their slots and close the gate until the stall drains.
 		{
 			let (
 				_client_tx,
@@ -1969,11 +1984,12 @@ mod tests {
 			tokio::time::timeout(std::time::Duration::from_secs(1), sender.entered_final.notified())
 				.await
 				.expect("consumer did not reach stalled final parity send");
-			assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+			assert_eq!(in_flight.load(Ordering::SeqCst), 0);
 			assert!(busy.load(Ordering::SeqCst));
 
-			// Queue remaining frames up to the admission limit while frame 1 is stalled.
-			for _ in 1..MAX_FRAMES_IN_FLIGHT {
+			// Queue MAX_FRAMES_IN_FLIGHT frames behind the stalled send; each keeps
+			// its slot until the consumer takes it, closing the drop gate.
+			for _ in 0..MAX_FRAMES_IN_FLIGHT {
 				assert!(in_flight.load(Ordering::SeqCst) < MAX_FRAMES_IN_FLIGHT);
 				in_flight.fetch_add(1, Ordering::SeqCst);
 				ctx_tx.send(test_frame_message(vec![0xAB; 4096])).await.unwrap();
@@ -1989,11 +2005,12 @@ mod tests {
 				.unwrap();
 			assert_eq!(in_flight.load(Ordering::SeqCst), 0);
 			assert!(!busy.load(Ordering::SeqCst));
-			assert_eq!(sender.calls.load(Ordering::SeqCst), MAX_FRAMES_IN_FLIGHT * 2);
+			assert_eq!(sender.calls.load(Ordering::SeqCst), (1 + MAX_FRAMES_IN_FLIGHT) * 2);
 		}
 
-		// Case 2: stall the final parity send and cancel via reset-epoch advance;
-		// all queued stale frames must be skipped and every slot released.
+		// Case 2: stall the final parity send with MAX_FRAMES_IN_FLIGHT frames queued
+		// behind it and cancel via reset-epoch advance; all queued stale frames must
+		// be skipped and every slot released.
 		{
 			let (
 				client_tx,
@@ -2040,7 +2057,7 @@ mod tests {
 				"owner",
 			));
 
-			for _ in 0..MAX_FRAMES_IN_FLIGHT {
+			for _ in 0..=MAX_FRAMES_IN_FLIGHT {
 				in_flight.fetch_add(1, Ordering::SeqCst);
 				ctx_tx.send(test_frame_message(vec![0xAB; 4096])).await.unwrap();
 			}
@@ -2062,7 +2079,7 @@ mod tests {
 		}
 
 		// Case 3: stall the final parity send and cancel via session shutdown;
-		// the stalled frame's slot is released and the consumer exits promptly.
+		// the consumer exits promptly and clears busy.
 		{
 			let (
 				_client_tx,
@@ -2114,7 +2131,8 @@ mod tests {
 			tokio::time::timeout(std::time::Duration::from_secs(1), sender.entered_final.notified())
 				.await
 				.expect("consumer did not reach stalled final parity send");
-			assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+			assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+			assert!(busy.load(Ordering::SeqCst));
 
 			stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
 			tokio::time::timeout(std::time::Duration::from_secs(1), consumer)
