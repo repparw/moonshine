@@ -1621,6 +1621,7 @@ mod tests {
 
 	struct HoldGate {
 		call_number: usize,
+		prefix_shards: usize,
 		entered_tx: Option<tokio::sync::oneshot::Sender<()>>,
 		release_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 	}
@@ -1656,11 +1657,22 @@ mod tests {
 			&self,
 			call_number: usize,
 		) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+			self.hold_on_call_after_prefix(call_number, 0)
+		}
+
+		/// Hold the Nth `send_part` call (1-indexed) pending after committing `prefix_shards`
+		/// shards (modeling GSO chunks already written before hitting socket `WRITABLE` backpressure).
+		fn hold_on_call_after_prefix(
+			&self,
+			call_number: usize,
+			prefix_shards: usize,
+		) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
 			let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
 			let (release_tx, release_rx) = tokio::sync::oneshot::channel();
 			let mut state = self.state.lock().unwrap();
 			state.hold = Some(HoldGate {
 				call_number,
+				prefix_shards,
 				entered_tx: Some(entered_tx),
 				release_rx: Some(release_rx),
 			});
@@ -1697,23 +1709,33 @@ mod tests {
 			shard_size: usize,
 			addr: std::net::SocketAddr,
 		) -> impl std::future::Future<Output = u32> + Send {
-			let labels: Vec<(u32, u32)> = bytes.chunks(shard_size).map(decode_label).collect();
+			let mut labels: Vec<(u32, u32)> = bytes.chunks(shard_size).map(decode_label).collect();
 			let state = self.state.clone();
 			async move {
-				let (call_num, release_rx) = {
+				let (call_num, release_rx, suffix) = {
 					let mut s = state.lock().unwrap();
 					s.send_calls += 1;
 					let call_num = s.send_calls;
-					let release_rx = match s.hold.as_mut() {
+					let held = match s.hold.as_mut() {
 						Some(gate) if gate.call_number == call_num => {
-							if let Some(tx) = gate.entered_tx.take() {
-								let _ = tx.send(());
-							}
-							gate.release_rx.take()
+							Some((gate.prefix_shards, gate.entered_tx.take(), gate.release_rx.take()))
 						},
 						_ => None,
 					};
-					(call_num, release_rx)
+					match held {
+						Some((prefix_shards, entered_tx, release_rx)) => {
+							let prefix_len = prefix_shards.min(labels.len());
+							let suffix = labels.split_off(prefix_len);
+							for (frame_id, seq) in labels {
+								s.sent.push((addr, frame_id, seq));
+							}
+							if let Some(tx) = entered_tx {
+								let _ = tx.send(());
+							}
+							(call_num, release_rx, suffix)
+						},
+						None => (call_num, None, labels),
+					}
 				};
 
 				if let Some(rx) = release_rx {
@@ -1721,7 +1743,7 @@ mod tests {
 				}
 
 				let mut s = state.lock().unwrap();
-				for (frame_id, seq) in labels {
+				for (frame_id, seq) in suffix {
 					s.sent.push((addr, frame_id, seq));
 				}
 				if let Some((target, _)) = &s.notify_after
@@ -2206,5 +2228,287 @@ mod tests {
 		);
 		let expected_prefix: Vec<(u32, u32)> = (0..4).map(|seq| (1, seq)).collect();
 		assert_eq!(sink.sent_to(addr_a), expected_prefix);
+	}
+
+	#[tokio::test]
+	async fn await_interruptible_updates_client_address_immediately_on_ordinary_ping() {
+		let addr_a = test_addr(41051);
+		let addr_b = test_addr(41052);
+
+		let routes = PingRoutes::new(Port::Video);
+		let mut address = routes.add(test_keys(), true);
+		let mut client_address = Some(addr_a);
+		let (reset_tx, mut reset_rx) = broadcast::channel(4);
+		let resume_pending = Arc::new(AtomicBool::new(false));
+		let stop = ShutdownManager::new();
+		let mut reset_epoch = 0u32;
+
+		let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+		{
+			let fut = await_interruptible(
+				std::future::pending::<()>(),
+				&mut client_address,
+				&mut address,
+				&resume_pending,
+				&mut reset_epoch,
+				&reset_tx,
+				&stop,
+			);
+			tokio::pin!(fut);
+
+			assert!(matches!(fut.as_mut().poll(&mut cx), std::task::Poll::Pending));
+			assert_eq!(routes.route(b"PING", addr_b), Routed::Client);
+			assert!(matches!(fut.as_mut().poll(&mut cx), std::task::Poll::Pending));
+		}
+
+		// Dropping the still-blocked future must observe the address update already applied
+		// while the inner future remained pending, with no reset.
+		assert_eq!(client_address, Some(addr_b));
+		assert_eq!(reset_epoch, 0);
+		assert!(reset_rx.try_recv().is_err());
+	}
+
+	#[tokio::test]
+	async fn unpaced_send_batch_services_ordinary_ping_and_aborts_on_resume() {
+		let addr_a = test_addr(41061);
+		let addr_b = test_addr(41062);
+
+		// Part 1: ordinary PING while unpaced send_batch is blocked after a committed prefix
+		// keeps the send future pinned (no replay of the prefix), completes frame 1 to addr_a
+		// exactly once, and sends frame 2 to addr_b.
+		{
+			let sink = ControlledSink::new();
+			let routes = PingRoutes::new(Port::Video);
+			let mut address = routes.add(test_keys(), true);
+			let mut client_address = Some(addr_a);
+			let (reset_tx, mut reset_rx) = broadcast::channel(4);
+			let resume_pending = Arc::new(AtomicBool::new(false));
+			let stop = ShutdownManager::new();
+			let send_log = congestion::SendLog::new();
+			let live = LiveVideo::default();
+			live.set_loss_pace(None);
+			let mut pacer = pacing::Pacer::new(None, true);
+			let frame_1 = labelled_shards(1, 16, 1408);
+			let frame_2 = labelled_shards(2, 12, 1408);
+			let mut reset_epoch = 0u32;
+
+			let (entered_rx, release_tx) = sink.hold_on_call_after_prefix(1, 4);
+			let sink_bg = sink.clone();
+			let routes_bg = routes.clone();
+			let driver = tokio::spawn(async move {
+				entered_rx.await.unwrap();
+				assert_eq!(sink_bg.send_calls(), 1);
+				assert_eq!(routes_bg.route(b"PING", addr_b), Routed::Client);
+				for _ in 0..8 {
+					tokio::task::yield_now().await;
+				}
+				assert_eq!(
+					sink_bg.send_calls(),
+					1,
+					"pinned unpaced send_batch future must not be restarted/replayed on ordinary PING"
+				);
+				release_tx.send(()).unwrap();
+			});
+
+			let outcome_1 = tokio::time::timeout(
+				TEST_TIMEOUT,
+				send_video_shards(
+					&frame_1,
+					&sink,
+					&mut client_address,
+					&mut address,
+					&resume_pending,
+					&mut reset_epoch,
+					&reset_tx,
+					&stop,
+					&send_log,
+					&live,
+					false,
+					&mut pacer,
+				),
+			)
+			.await
+			.expect("unpaced ordinary PING send should complete once released");
+			driver.await.unwrap();
+
+			assert!(matches!(outcome_1, SendOutcome::Sent(0)));
+			assert_eq!(reset_epoch, 0);
+			assert!(reset_rx.try_recv().is_err());
+			assert_eq!(client_address, Some(addr_b));
+
+			let outcome_2 = tokio::time::timeout(
+				TEST_TIMEOUT,
+				send_video_shards(
+					&frame_2,
+					&sink,
+					&mut client_address,
+					&mut address,
+					&resume_pending,
+					&mut reset_epoch,
+					&reset_tx,
+					&stop,
+					&send_log,
+					&live,
+					false,
+					&mut pacer,
+				),
+			)
+			.await
+			.expect("next unpaced frame should complete to new route");
+			assert!(matches!(outcome_2, SendOutcome::Sent(0)));
+
+			let expected_1: Vec<(u32, u32)> = (0..16).map(|seq| (1, seq)).collect();
+			let expected_2: Vec<(u32, u32)> = (0..12).map(|seq| (2, seq)).collect();
+			assert_eq!(sink.sent_to(addr_a), expected_1);
+			assert_eq!(sink.sent_to(addr_b), expected_2);
+		}
+
+		// Part 2: resume PING while unpaced send_batch is blocked before its first write
+		// aborts before writability is released with zero shards sent.
+		{
+			let sink = ControlledSink::new();
+			let routes = PingRoutes::new(Port::Video);
+			let mut address = routes.add(test_keys(), true);
+			let mut client_address = Some(addr_a);
+			let (reset_tx, mut reset_rx) = broadcast::channel(4);
+			let resume_pending = Arc::new(AtomicBool::new(false));
+			let stop = ShutdownManager::new();
+			let send_log = congestion::SendLog::new();
+			let live = LiveVideo::default();
+			live.set_loss_pace(None);
+			let mut pacer = pacing::Pacer::new(None, true);
+			let stale_frame = labelled_shards(1, 16, 1408);
+			let mut reset_epoch = 0u32;
+
+			let (entered_rx, release_tx) = sink.hold_on_call(1);
+			let routes_bg = routes.clone();
+			let resume_bg = resume_pending.clone();
+			let inject = tokio::spawn(async move {
+				entered_rx.await.unwrap();
+				resume_bg.store(true, Ordering::Relaxed);
+				assert_eq!(routes_bg.route(b"PING", addr_b), Routed::Client);
+			});
+
+			let outcome = tokio::time::timeout(
+				TEST_TIMEOUT,
+				send_video_shards(
+					&stale_frame,
+					&sink,
+					&mut client_address,
+					&mut address,
+					&resume_pending,
+					&mut reset_epoch,
+					&reset_tx,
+					&stop,
+					&send_log,
+					&live,
+					false,
+					&mut pacer,
+				),
+			)
+			.await
+			.expect("resume PING must cancel blocked unpaced send_batch before writability is released");
+			inject.await.unwrap();
+
+			assert!(matches!(outcome, SendOutcome::Reset));
+			assert_eq!(reset_epoch, 1);
+			assert_eq!(reset_rx.try_recv(), Ok(1));
+			assert!(reset_rx.try_recv().is_err());
+			assert_eq!(client_address, Some(addr_b));
+			assert!(
+				release_tx.send(()).is_err(),
+				"blocked unpaced send_batch future should have been dropped on resume reset"
+			);
+			assert!(sink.sent_to(addr_a).is_empty());
+			assert!(sink.sent_to(addr_b).is_empty());
+		}
+
+		// Part 3: resume PING while unpaced send_batch is blocked partway through its chunks
+		// (after a committed prefix) abandons the unsent suffix before writability is released
+		// and delivers the first new-epoch frame to the resumed route.
+		{
+			let sink = ControlledSink::new();
+			let routes = PingRoutes::new(Port::Video);
+			let mut address = routes.add(test_keys(), true);
+			let mut client_address = Some(addr_a);
+			let (reset_tx, mut reset_rx) = broadcast::channel(4);
+			let resume_pending = Arc::new(AtomicBool::new(false));
+			let stop = ShutdownManager::new();
+			let send_log = congestion::SendLog::new();
+			let live = LiveVideo::default();
+			live.set_loss_pace(None);
+			let mut pacer = pacing::Pacer::new(None, true);
+			let stale_frame = labelled_shards(1, 16, 1408);
+			let fresh_frame = labelled_shards(2, 12, 1408);
+			let mut reset_epoch = 0u32;
+
+			let (entered_rx, release_tx) = sink.hold_on_call_after_prefix(1, 4);
+			let routes_bg = routes.clone();
+			let resume_bg = resume_pending.clone();
+			let inject = tokio::spawn(async move {
+				entered_rx.await.unwrap();
+				resume_bg.store(true, Ordering::Relaxed);
+				assert_eq!(routes_bg.route(b"PING", addr_b), Routed::Client);
+			});
+
+			let outcome = tokio::time::timeout(
+				TEST_TIMEOUT,
+				send_video_shards(
+					&stale_frame,
+					&sink,
+					&mut client_address,
+					&mut address,
+					&resume_pending,
+					&mut reset_epoch,
+					&reset_tx,
+					&stop,
+					&send_log,
+					&live,
+					false,
+					&mut pacer,
+				),
+			)
+			.await
+			.expect("resume PING must cancel partially sent unpaced send_batch before writability is released");
+			inject.await.unwrap();
+
+			assert!(matches!(outcome, SendOutcome::Reset));
+			assert_eq!(reset_epoch, 1);
+			assert_eq!(reset_rx.try_recv(), Ok(1));
+			assert!(reset_rx.try_recv().is_err());
+			assert_eq!(client_address, Some(addr_b));
+			assert!(
+				release_tx.send(()).is_err(),
+				"partially sent unpaced send_batch future should have been dropped on resume reset"
+			);
+
+			let expected_prefix: Vec<(u32, u32)> = (0..4).map(|seq| (1, seq)).collect();
+			assert_eq!(sink.sent_to(addr_a), expected_prefix);
+			assert!(sink.sent_to(addr_b).is_empty());
+
+			let fresh_outcome = tokio::time::timeout(
+				TEST_TIMEOUT,
+				send_video_shards(
+					&fresh_frame,
+					&sink,
+					&mut client_address,
+					&mut address,
+					&resume_pending,
+					&mut reset_epoch,
+					&reset_tx,
+					&stop,
+					&send_log,
+					&live,
+					false,
+					&mut pacer,
+				),
+			)
+			.await
+			.expect("new-epoch unpaced frame should complete without deadlocking");
+			assert!(matches!(fresh_outcome, SendOutcome::Sent(0)));
+			assert_eq!(sink.sent_to(addr_a), expected_prefix);
+			let expected_fresh: Vec<(u32, u32)> = (0..12).map(|seq| (2, seq)).collect();
+			assert_eq!(sink.sent_to(addr_b), expected_fresh);
+		}
 	}
 }
