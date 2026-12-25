@@ -160,9 +160,11 @@ pub(super) struct EncodeLoop<'a> {
 	/// Tracks compositor buffers whose release wait ended early so they stay
 	/// pinned until GPU completion is established (and bounds repeated timeouts).
 	deferred_releases: DeferredReleaseTracker<Arc<ferriscope::Frame>, Arc<CachedImport>>,
-	/// Captured frames rejected before encode (backpressure or import/fence error)
-	/// since the previous submitted frame.
-	pending_capture_rejects: u64,
+	/// Monotonic total of captured frames rejected before encode (backpressure
+	/// or import/fence error). Carried on every submitted `FrameContext` so the
+	/// consumer can take differences at `FrameStats` emission without losing
+	/// rejects when a submitted frame fails readback or packetization.
+	capture_rejects_total: u64,
 
 	/// The metadata of HDR content that declares none.
 	hdr_fallback: HdrMetadata,
@@ -221,7 +223,7 @@ impl<'a> EncodeLoop<'a> {
 			slow_game: SlowGame::new(frame_interval),
 			importer: None,
 			deferred_releases: DeferredReleaseTracker::new(),
-			pending_capture_rejects: 0,
+			capture_rejects_total: 0,
 			hdr_fallback: HdrMetadata::fallback_for(ctx.display_luminance),
 			hdr_state: HdrModeState {
 				enabled: ctx.dynamic_range == VideoDynamicRange::Hdr,
@@ -566,7 +568,7 @@ impl<'a> EncodeLoop<'a> {
 					inject_hdr: injects_hdr(&self.encoder),
 					hdr_metadata: self.hdr_state.metadata.or(Some(self.hdr_fallback)),
 					content: None,
-					capture_rejects: 0,
+					capture_rejects_total: self.capture_rejects_total,
 				};
 				self.numbers.next += 1;
 				self.live.counters.repeated();
@@ -636,7 +638,7 @@ impl<'a> EncodeLoop<'a> {
 		self.deferred_releases
 			.reclaim_ready(|import| import.try_poll_released());
 		if !self.admits_frame() {
-			self.pending_capture_rejects += 1;
+			self.capture_rejects_total += 1;
 			return Ok(ControlFlow::Continue(()));
 		}
 
@@ -646,7 +648,7 @@ impl<'a> EncodeLoop<'a> {
 		let (import, format, fence_wait, dmabuf_import) = match self.import(&frame) {
 			Ok(import) => import,
 			Err(e) => {
-				self.pending_capture_rejects += 1;
+				self.capture_rejects_total += 1;
 				tracing::warn!("Dropping frame: {e}");
 				return Ok(ControlFlow::Continue(()));
 			},
@@ -670,7 +672,6 @@ impl<'a> EncodeLoop<'a> {
 				let submitted_at = Instant::now();
 				let (release_wait_tx, release_wait_rx) = oneshot::channel();
 				let inject_hdr = injects_hdr(&self.encoder);
-				let capture_rejects = std::mem::take(&mut self.pending_capture_rejects);
 				let context = FrameContext {
 					created_at: captured_at,
 					sequence: Some(frame.info.sequence),
@@ -684,7 +685,7 @@ impl<'a> EncodeLoop<'a> {
 					inject_hdr,
 					hdr_metadata: self.hdr_state.metadata.or(Some(self.hdr_fallback)),
 					content: Some(content),
-					capture_rejects,
+					capture_rejects_total: self.capture_rejects_total,
 				};
 				self.numbers.next += 1;
 				self.live.counters.submitted();

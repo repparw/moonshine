@@ -327,7 +327,8 @@ pub struct FrameStats {
 	/// Whether this frame is a key (IDR) frame.
 	pub is_key_frame: bool,
 	/// Number of captured frames rejected before encode (backpressure or import/fence failure)
-	/// since the previous submitted frame.
+	/// since the previous emitted frame, carrying across frames dropped on readback or
+	/// packetization failure.
 	pub capture_rejects: u64,
 }
 
