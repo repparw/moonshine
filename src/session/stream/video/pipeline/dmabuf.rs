@@ -76,17 +76,20 @@ pub(crate) const RELEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// interrupts a release wait within ~50ms.
 pub(crate) const RELEASE_WAIT_POLL_SLICE: Duration = Duration::from_millis(50);
 
-/// Bounded fallback wait per deferred buffer when `encoder.flush()` fails on
-/// shutdown, to check whether the GPU actually finished reading before deciding
-/// whether the compositor buffer can be safely returned.
+/// Per-buffer fallback wait applied **only** after `encoder.flush()` returns an
+/// error on exit. `encoder.flush()` itself (PixelForge's `FreeSlots::wait_all`)
+/// has no deadline. This timeout only bounds the post-failure semaphore check;
+/// a timeout alone never establishes that the compositor can safely reuse a
+/// buffer (unconfirmed buffers stay retained).
 pub(crate) const FAILED_FLUSH_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Consecutive release timeouts before aborting the encode loop and triggering
 /// session shutdown instead of pinning compositor buffers indefinitely.
 pub(crate) const MAX_CONSECUTIVE_RELEASE_TIMEOUTS: usize = 3;
 
-/// Maximum number of deferred (unreleased) compositor buffers allowed in flight
-/// before aborting the encode loop.
+/// Hard limit on deferred (unreleased) compositor buffers retained in flight.
+/// Once this many buffers are retained, the encode loop stops admitting work
+/// while preserving ownership of all pending frames.
 pub(crate) const MAX_DEFERRED_FRAMES: usize = 4;
 
 /// Outcome of a bounded, shutdown-aware release semaphore wait.
@@ -124,28 +127,27 @@ fn wait_points_with_slices<F, S>(
 	poll_slice: Duration,
 	is_shutdown: S,
 	mut wait_slice: F,
-) -> Result<(ReleaseWaitOutcome, Duration), vk::Result>
+) -> Result<ReleaseWaitOutcome, vk::Result>
 where
 	F: FnMut(Duration) -> vk::Result,
 	S: Fn() -> bool,
 {
-	let started = Instant::now();
-	let deadline = started + timeout;
+	let deadline = Instant::now() + timeout;
 	let slice = poll_slice.max(Duration::from_millis(1));
 
 	loop {
 		if is_shutdown() {
-			return Ok((ReleaseWaitOutcome::Shutdown, started.elapsed()));
+			return Ok(ReleaseWaitOutcome::Shutdown);
 		}
 
 		let now = Instant::now();
 		if now >= deadline {
-			return Ok((ReleaseWaitOutcome::TimedOut, started.elapsed()));
+			return Ok(ReleaseWaitOutcome::TimedOut);
 		}
 
 		let remaining = deadline.saturating_duration_since(now);
 		match wait_slice(remaining.min(slice)) {
-			vk::Result::SUCCESS => return Ok((ReleaseWaitOutcome::Released, started.elapsed())),
+			vk::Result::SUCCESS => return Ok(ReleaseWaitOutcome::Released),
 			vk::Result::TIMEOUT => continue,
 			err => return Err(err),
 		}
@@ -176,6 +178,13 @@ impl<F, I> DeferredReleaseTracker<F, I> {
 		}
 	}
 
+	/// Whether another frame may be admitted without exceeding
+	/// `max_deferred_frames`. Once `max_deferred_frames` buffers are retained,
+	/// no further work is admitted until at least one is reclaimed.
+	pub(crate) fn can_admit(&self) -> bool {
+		self.deferred.len() < self.max_deferred_frames
+	}
+
 	/// Non-blockingly re-check deferred buffers and drop any whose GPU read
 	/// has now completed.
 	pub(crate) fn reclaim_ready<P>(&mut self, mut is_released: P) -> usize
@@ -193,7 +202,9 @@ impl<F, I> DeferredReleaseTracker<F, I> {
 	/// - On `Released`: drops `frame` immediately and resets the timeout streak.
 	/// - On `Shutdown`: pins `(frame, import)` until `drain_on_exit`.
 	/// - On `TimedOut`: pins `(frame, import)` and returns `Err` once
-	///   consecutive timeouts or total deferred buffers hit the policy bound.
+	///   consecutive timeouts reach `max_consecutive_timeouts` or retained
+	///   deferred buffers reach `max_deferred_frames` (stopping admission
+	///   before a `(max_deferred_frames + 1)`-th buffer can be pinned).
 	/// - On `Err(vk_err)`: pins `(frame, import)` and returns `Err` to stop
 	///   the encode loop immediately.
 	pub(crate) fn record_release(
@@ -223,9 +234,9 @@ impl<F, I> DeferredReleaseTracker<F, I> {
 						self.deferred.len()
 					));
 				}
-				if self.deferred.len() > self.max_deferred_frames {
+				if self.deferred.len() >= self.max_deferred_frames {
 					return Err(format!(
-						"Deferred unreleased DMA-BUF count ({}) exceeded limit ({}); stopping video pipeline",
+						"Deferred unreleased DMA-BUF count ({}) reached limit ({}); stopping video pipeline",
 						self.deferred.len(),
 						self.max_deferred_frames
 					));
@@ -243,12 +254,15 @@ impl<F, I> DeferredReleaseTracker<F, I> {
 
 	/// Drain deferred buffers when the encode loop exits.
 	///
-	/// Calls `flush()` first. If `flush()` succeeds, every in-flight GPU read
-	/// has completed and all deferred buffers are dropped. If `flush()` fails,
-	/// each deferred buffer is checked with `confirm_release`; only confirmed
-	/// buffers are dropped, and any unconfirmed buffers are returned in
-	/// [`DrainResult::FlushFailedUnreleased`] so they are never prematurely
-	/// returned to the compositor.
+	/// Calls `flush()` first. Note that `flush()` itself has no deadline (in
+	/// production `encoder.flush()` delegates to PixelForge's
+	/// `FreeSlots::wait_all`, which blocks until all slots return or an error
+	/// occurs). If `flush()` succeeds, every in-flight GPU read has completed
+	/// and all deferred buffers are dropped. Only after `flush()` returns `Err`
+	/// does the fallback `confirm_release` check run per deferred buffer; only
+	/// buffers explicitly confirmed (`Ok(true)`) are dropped, while any timed-out
+	/// or unconfirmed buffers are returned in [`DrainResult::FlushFailedUnreleased`]
+	/// because a timeout alone never establishes safe compositor reuse.
 	pub(crate) fn drain_on_exit<Fl, E, C>(mut self, flush: Fl, mut confirm_release: C) -> DrainResult<F, I>
 	where
 		Fl: FnOnce() -> Result<(), E>,
@@ -483,11 +497,8 @@ impl CachedImport {
 	}
 
 	/// Wait (bounded and shutdown-preemptable) for every submitted frame reading
-	/// this image to finish, returning the outcome and elapsed wait duration.
-	pub(crate) fn wait_released(
-		&self,
-		is_shutdown: impl Fn() -> bool,
-	) -> Result<(ReleaseWaitOutcome, Duration), vk::Result> {
+	/// this image to finish.
+	pub(crate) fn wait_released(&self, is_shutdown: impl Fn() -> bool) -> Result<ReleaseWaitOutcome, vk::Result> {
 		self.wait_released_with_timeout(RELEASE_WAIT_TIMEOUT, is_shutdown)
 	}
 
@@ -497,10 +508,10 @@ impl CachedImport {
 		&self,
 		timeout: Duration,
 		is_shutdown: impl Fn() -> bool,
-	) -> Result<(ReleaseWaitOutcome, Duration), vk::Result> {
+	) -> Result<ReleaseWaitOutcome, vk::Result> {
 		let points = self.source.released();
 		if points.is_empty() {
-			return Ok((ReleaseWaitOutcome::Released, Duration::ZERO));
+			return Ok(ReleaseWaitOutcome::Released);
 		}
 
 		let semaphores: Vec<vk::Semaphore> = points.iter().map(|p| p.semaphore).collect();
@@ -942,7 +953,7 @@ mod tests {
 	#[test]
 	fn wait_points_with_slices_succeeds_after_retries() {
 		let calls = AtomicUsize::new(0);
-		let (outcome, _elapsed) = wait_points_with_slices(
+		let outcome = wait_points_with_slices(
 			Duration::from_secs(1),
 			Duration::from_millis(5),
 			|| false,
@@ -963,7 +974,7 @@ mod tests {
 	fn wait_points_with_slices_preempts_on_shutdown() {
 		let shutdown = AtomicBool::new(false);
 		let calls = AtomicUsize::new(0);
-		let (outcome, _elapsed) = wait_points_with_slices(
+		let outcome = wait_points_with_slices(
 			Duration::from_secs(2),
 			Duration::from_millis(5),
 			|| shutdown.load(Ordering::Relaxed),
@@ -981,7 +992,8 @@ mod tests {
 
 	#[test]
 	fn wait_points_with_slices_bounds_timeout() {
-		let (outcome, elapsed) = wait_points_with_slices(
+		let started = std::time::Instant::now();
+		let outcome = wait_points_with_slices(
 			Duration::from_millis(20),
 			Duration::from_millis(5),
 			|| false,
@@ -991,6 +1003,7 @@ mod tests {
 			},
 		)
 		.unwrap();
+		let elapsed = started.elapsed();
 		assert_eq!(outcome, ReleaseWaitOutcome::TimedOut);
 		assert!(elapsed >= Duration::from_millis(15));
 		assert!(elapsed < Duration::from_secs(1));
@@ -1143,5 +1156,71 @@ mod tests {
 			.unwrap();
 		assert!(dropped2.load(Ordering::SeqCst));
 		assert_eq!(tracker.consecutive_timeouts(), 0);
+	}
+
+	#[test]
+	fn interleaved_timeouts_and_releases_stop_at_four_deferred_buffers() {
+		let mut tracker = DeferredReleaseTracker::with_limits(3, 4);
+		let mut pending_flags = Vec::new();
+
+		// Interleave TimedOut and Released without any successful reclaims.
+		// Consecutive timeouts reset on each Released, so the first 3 TimedOut
+		// frames stay below both bounds while accumulating 3 deferred buffers.
+		for i in 0..3 {
+			assert!(tracker.can_admit(), "should admit work while below 4 deferred buffers");
+			assert_eq!(tracker.reclaim_ready(|_| Ok(false)), 0);
+
+			let (timed_out_buf, timed_out_dropped) = TrackedBuffer::new();
+			pending_flags.push(timed_out_dropped);
+			assert!(
+				tracker
+					.record_release(timed_out_buf, i, Ok(ReleaseWaitOutcome::TimedOut))
+					.is_ok(),
+				"deferred buffer {} should stay below the hard limit of 4",
+				i + 1
+			);
+			assert_eq!(tracker.deferred_len(), i + 1);
+			assert!(tracker.can_admit());
+
+			let (released_buf, released_dropped) = TrackedBuffer::new();
+			assert!(
+				tracker
+					.record_release(released_buf, 100 + i, Ok(ReleaseWaitOutcome::Released))
+					.is_ok()
+			);
+			assert!(released_dropped.load(Ordering::SeqCst));
+			assert_eq!(tracker.consecutive_timeouts(), 0);
+			assert_eq!(tracker.deferred_len(), i + 1);
+		}
+
+		// Retaining the 4th deferred buffer must trigger the hard-limit error
+		// immediately and stop admitting further work rather than pinning a 5th.
+		assert!(tracker.can_admit());
+		let (buf4, dropped4) = TrackedBuffer::new();
+		pending_flags.push(dropped4);
+		let err = tracker
+			.record_release(buf4, 3, Ok(ReleaseWaitOutcome::TimedOut))
+			.unwrap_err();
+		assert!(err.contains("reached limit (4)"), "unexpected error: {err}");
+		assert_eq!(tracker.deferred_len(), 4);
+		assert!(
+			!tracker.can_admit(),
+			"must stop admitting work once the 4th deferred buffer is retained"
+		);
+		assert!(
+			pending_flags.iter().all(|f| !f.load(Ordering::SeqCst)),
+			"all 4 pending frames must retain ownership until GPU release is confirmed"
+		);
+
+		// On a failed flush where release cannot be confirmed, ownership of all
+		// 4 pending frames is still preserved.
+		match tracker.drain_on_exit(|| Err::<(), &str>("simulated flush failure"), |_| Ok(false)) {
+			DrainResult::FlushFailedUnreleased { unreleased, .. } => {
+				assert_eq!(unreleased.len(), 4);
+				assert!(pending_flags.iter().all(|f| !f.load(Ordering::SeqCst)));
+				drop(unreleased);
+			},
+			other => panic!("expected FlushFailedUnreleased with 4 buffers, got {other:?}"),
+		}
 	}
 }

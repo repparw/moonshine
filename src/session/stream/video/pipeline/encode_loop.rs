@@ -279,16 +279,19 @@ impl<'a> EncodeLoop<'a> {
 			}
 		}
 
-		// Drain in-flight encodes (barrier so every packet reaches the consumer
-		// and the GPU finishes reading deferred buffers) BEFORE returning
-		// compositor buffers. If flush fails, only buffers whose release
-		// semaphore confirms completion are dropped.
+		// Drain in-flight encodes before returning deferred compositor buffers.
+		// Note: `encoder.flush()` (PixelForge's `FreeSlots::wait_all`) has no
+		// deadline and waits until all slots return or the encoder errors.
+		// `FAILED_FLUSH_DRAIN_TIMEOUT` applies ONLY to the per-buffer fallback
+		// semaphore check after `flush()` returns `Err`; a timeout alone never
+		// establishes that the compositor can safely reuse a buffer, so any
+		// unconfirmed buffers remain retained.
 		match self.deferred_releases.drain_on_exit(
 			|| self.encoder.flush(),
 			|import| {
 				import
 					.wait_released_with_timeout(FAILED_FLUSH_DRAIN_TIMEOUT, || false)
-					.map(|(outcome, _)| outcome == ReleaseWaitOutcome::Released)
+					.map(|outcome| outcome == ReleaseWaitOutcome::Released)
 			},
 		) {
 			DrainResult::AllReleased => {},
@@ -591,6 +594,9 @@ impl<'a> EncodeLoop<'a> {
 	/// encoded P-frame chain valid (a skipped frame never enters the encoder's reference state).
 	/// Encoding the last frame again for a key frame is never gated: the client needs it.
 	fn admits_frame(&mut self) -> bool {
+		if !self.deferred_releases.can_admit() {
+			return false;
+		}
 		if self.encoded.in_flight() < MAX_FRAMES_IN_FLIGHT {
 			return true;
 		}
@@ -685,30 +691,34 @@ impl<'a> EncodeLoop<'a> {
 				self.recovery_due = false;
 				let consumer_there = self.encoded.send(context, packet);
 
-				// The encoder reads the frame after `submit` returns. Once it has, dropping the
-				// frame returns its buffer to the compositor. Bounded and shutdown-preemptable so
-				// a wedged GPU or session shutdown never hangs the pipeline thread; buffers that
-				// do not release inline stay pinned until GPU completion is established.
-				let release_result = match import.wait_released(|| stop.is_shutdown_triggered()) {
-					Ok((outcome, elapsed)) => {
-						let _ = release_wait_tx.send(elapsed);
-						if outcome != ReleaseWaitOutcome::Released {
-							tracing::warn!(
-								?outcome,
-								elapsed_us = elapsed.as_micros() as u64,
-								"DMA-BUF release wait ended early; deferring buffer return until GPU release is confirmed"
-							);
-						} else if inject_hdr {
+				// Timing instrumentation: measure the post-submit release wait
+				// independently of the deferred-release / shutdown policy below.
+				let release_wait_started = Instant::now();
+				let release_result = import.wait_released(|| stop.is_shutdown_triggered());
+				let release_wait_elapsed = release_wait_started.elapsed();
+				let _ = release_wait_tx.send(release_wait_elapsed);
+
+				// Release & shutdown policy: the encoder reads the frame after `submit`
+				// returns. Dropping the frame returns its buffer to the compositor, so
+				// buffers that do not confirm release inline stay pinned until GPU
+				// completion is established (a timeout alone never proves safe reuse).
+				match &release_result {
+					Ok(ReleaseWaitOutcome::Released) => {
+						if inject_hdr {
 							self.measure_light(&import, content);
 						}
-						Ok(outcome)
+					},
+					Ok(outcome) => {
+						tracing::warn!(
+							?outcome,
+							elapsed_us = release_wait_elapsed.as_micros() as u64,
+							"DMA-BUF release wait ended early; deferring buffer return until GPU release is confirmed"
+						);
 					},
 					Err(e) => {
-						let _ = release_wait_tx.send(Duration::ZERO);
 						tracing::warn!("Failed to wait for the encoder to read a frame: {e}");
-						Err(e)
 					},
-				};
+				}
 				self.deferred_releases.record_release(frame, import, release_result)?;
 
 				if !self.key_frame_due {
