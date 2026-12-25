@@ -596,9 +596,6 @@ impl<'a> EncodeLoop<'a> {
 	/// encoded P-frame chain valid (a skipped frame never enters the encoder's reference state).
 	/// Encoding the last frame again for a key frame is never gated: the client needs it.
 	fn admits_frame(&mut self) -> bool {
-		if !self.deferred_releases.can_admit() {
-			return false;
-		}
 		if self.encoded.in_flight() < MAX_FRAMES_IN_FLIGHT {
 			return true;
 		}
@@ -637,6 +634,10 @@ impl<'a> EncodeLoop<'a> {
 		self.budget_frame(Instant::now());
 		self.deferred_releases
 			.reclaim_ready(|import| import.try_poll_released());
+		if !self.deferred_releases.can_admit() {
+			self.capture_rejects_total += 1;
+			return Ok(ControlFlow::Continue(()));
+		}
 		if !self.admits_frame() {
 			self.capture_rejects_total += 1;
 			return Ok(ControlFlow::Continue(()));
@@ -693,11 +694,12 @@ impl<'a> EncodeLoop<'a> {
 				let consumer_there = self.encoded.send(context, packet);
 
 				// Timing instrumentation: measure the post-submit release wait
-				// independently of the deferred-release / shutdown policy below.
-				let release_wait_started = Instant::now();
-				let release_result = import.wait_released(|| stop.is_shutdown_triggered());
-				let release_wait_elapsed = release_wait_started.elapsed();
-				let _ = release_wait_tx.send(release_wait_elapsed);
+				// independently of the release / shutdown policy below so the
+				// same telemetry works against unchanged `SourceImage::wait_released()`
+				// or bounded deferred-release waits.
+				let (release_wait_elapsed, release_result) = measure_release_wait(release_wait_tx, || {
+					import.wait_released(|| stop.is_shutdown_triggered())
+				});
 
 				// Release & shutdown policy: the encoder reads the frame after `submit`
 				// returns. Dropping the frame returns its buffer to the compositor, so
@@ -934,6 +936,18 @@ impl<'a> EncodeLoop<'a> {
 	}
 }
 
+/// Measure a post-submit DMA-BUF release wait and deliver the duration over
+/// `release_wait_tx`. Kept generic over the wait result so timing telemetry
+/// stays independent of whether the caller uses unchanged
+/// `SourceImage::wait_released()` or bounded deferred-release ownership.
+fn measure_release_wait<T>(release_wait_tx: oneshot::Sender<Duration>, wait: impl FnOnce() -> T) -> (Duration, T) {
+	let started = Instant::now();
+	let outcome = wait();
+	let elapsed = started.elapsed();
+	let _ = release_wait_tx.send(elapsed);
+	(elapsed, outcome)
+}
+
 /// The time between two frames at a rate in millihertz.
 fn interval(fps_millihz: u32) -> Duration {
 	Duration::from_secs_f64(1000.0 / f64::from(fps_millihz.max(1)))
@@ -941,7 +955,11 @@ fn interval(fps_millihz: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-	use super::FrameNumbers;
+	use std::time::Duration;
+
+	use tokio::sync::oneshot;
+
+	use super::{FrameNumbers, measure_release_wait};
 
 	#[test]
 	fn client_frame_numbers_map_to_display_order() {
@@ -975,5 +993,18 @@ mod tests {
 		assert!(!numbers.is_answered(12, 20));
 		// Loss from before the answered one.
 		assert!(!numbers.is_answered(8, 9));
+	}
+
+	#[test]
+	fn measure_release_wait_works_with_unchanged_wait_result() {
+		let (tx, mut rx) = oneshot::channel();
+		let (elapsed, outcome): (Duration, Result<(), &str>) = measure_release_wait(tx, || {
+			std::thread::sleep(Duration::from_millis(2));
+			Ok(())
+		});
+		assert_eq!(outcome, Ok(()));
+		let delivered = rx.try_recv().expect("release_wait duration must be sent");
+		assert_eq!(delivered, elapsed);
+		assert!(delivered >= Duration::from_millis(1));
 	}
 }
