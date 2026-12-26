@@ -1156,8 +1156,9 @@ mod tests {
 			.set_bitrate(opus::Bitrate::Bits(config.stream_config.bitrate as i32))
 			.expect("set_bitrate should succeed");
 	}
+
 	#[tokio::test]
-	async fn surround51_642014523_six_tone_encode_decode_and_resume() {
+	async fn surround51_642014523_six_tone_encode_decode_and_key_rotation() {
 		use aes::cipher::{Array, BlockModeDecrypt, KeyIvInit};
 		use inout::block_padding::Pkcs7;
 
@@ -1356,9 +1357,9 @@ mod tests {
 			assert_six_tone_isolation(&decoded_by_channel, phase_label);
 		};
 
-		// Phase 1: initial session with launch SDP and initial keys.
-		let initial_sdp = surround_param_lines(Some(sp));
-		let mut initial_decoder = decoder_from_sdp(&initial_sdp);
+		// Phase 1: initial encode/decode with SDP-derived decoder and initial keys.
+		let sdp = surround_param_lines(Some(sp));
+		let mut initial_decoder = decoder_from_sdp(&sdp);
 		run_phase(
 			&mut initial_decoder,
 			&initial_keys,
@@ -1369,19 +1370,19 @@ mod tests {
 		)
 		.await;
 
-		// Phase 2: resume with rotated SessionKeyData and a fresh MSDecoder initialized from resumed DESCRIBE SDP.
-		let resumed_keys = SessionKeyData::new(vec![0x22; 16], 0x0506_0708);
-		keys_tx.send_replace(resumed_keys.clone());
+		// Phase 2: rotate SessionKeyData via keys_tx and verify decoding with a fresh MSDecoder
+		// (scoped to key rotation + fresh decoder; does not exercise the HTTP/RTSP resume handler).
+		let rotated_keys = SessionKeyData::new(vec![0x22; 16], 0x0506_0708);
+		keys_tx.send_replace(rotated_keys.clone());
 
-		let resumed_sdp = surround_param_lines(Some(sp));
-		let mut resumed_decoder = decoder_from_sdp(&resumed_sdp);
+		let mut fresh_decoder = decoder_from_sdp(&sdp);
 		run_phase(
-			&mut resumed_decoder,
-			&resumed_keys,
+			&mut fresh_decoder,
+			&rotated_keys,
 			Some(&initial_keys),
 			&mut sample_cursor,
 			&mut packet_rx,
-			"resumed",
+			"rotated",
 		)
 		.await;
 
