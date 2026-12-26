@@ -13,10 +13,7 @@ use smithay::backend::allocator::Buffer;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::content_rate::ContentRate;
-use super::dmabuf::{
-	CachedImport, DeferredReleaseTracker, DmaBufImporter, DmaBufPlane, DrainResult, FAILED_FLUSH_DRAIN_TIMEOUT,
-	ReleaseWaitOutcome,
-};
+use super::dmabuf::{CachedImport, DmaBufImporter, DmaBufPlane};
 use super::encoder::StreamEncoder;
 use super::light::{Light, LightMeter, LightSource};
 use super::slow_game::SlowGame;
@@ -157,9 +154,6 @@ pub(super) struct EncodeLoop<'a> {
 
 	/// Imports the DMA-BUFs without a copy. Made for the first frame.
 	importer: Option<DmaBufImporter>,
-	/// Tracks compositor buffers whose release wait ended early so they stay
-	/// pinned until GPU completion is established (and bounds repeated timeouts).
-	deferred_releases: DeferredReleaseTracker<Arc<ferriscope::Frame>, Arc<CachedImport>>,
 	/// Monotonic total of captured frames rejected before encode (backpressure
 	/// or import/fence error). Carried on every submitted `FrameContext` so the
 	/// consumer can take differences at `FrameStats` emission without losing
@@ -222,7 +216,6 @@ impl<'a> EncodeLoop<'a> {
 			content_rate: ContentRate::new(shape.fps_millihz, now),
 			slow_game: SlowGame::new(frame_interval),
 			importer: None,
-			deferred_releases: DeferredReleaseTracker::new(),
 			capture_rejects_total: 0,
 			hdr_fallback: HdrMetadata::fallback_for(ctx.display_luminance),
 			hdr_state: HdrModeState {
@@ -240,7 +233,6 @@ impl<'a> EncodeLoop<'a> {
 	pub(super) fn run(mut self, frames: FrameHub, stop: &ShutdownManager<SessionShutdownReason>) -> Result<(), String> {
 		// The compositor is launched before the streams start.
 		let mut frames = frames.subscribe()?;
-		let mut loop_result = Ok(());
 		while !stop.is_shutdown_triggered() {
 			self.key_frame_due = false;
 			self.follow_presence();
@@ -256,23 +248,13 @@ impl<'a> EncodeLoop<'a> {
 			match frames.recv_timeout(wait) {
 				// While the client is away, the captures are dropped before the encoder.
 				Ok(_) if self.away => {},
-				Ok(frame) => match self.encode(frame, stop) {
-					Ok(ControlFlow::Continue(())) => {},
-					Ok(ControlFlow::Break(())) => {
+				Ok(frame) => {
+					if self.encode(frame)?.is_break() {
 						tracing::debug!("Packet consumer gone; stopping encoding loop.");
-						break;
-					},
-					Err(e) => {
-						loop_result = Err(e);
-						break;
-					},
-				},
-				Err(ferriscope::RecvTimeoutError::Timeout) => {
-					if let Err(e) = self.without_frame(repeat_at) {
-						loop_result = Err(e);
 						break;
 					}
 				},
+				Err(ferriscope::RecvTimeoutError::Timeout) => self.without_frame(repeat_at)?,
 				Err(ferriscope::RecvTimeoutError::Disconnected) => {
 					tracing::debug!("Frame channel disconnected - compositor stopped");
 					let _ = stop.trigger_shutdown(SessionShutdownReason::CompositorStopped);
@@ -281,41 +263,11 @@ impl<'a> EncodeLoop<'a> {
 			}
 		}
 
-		// Drain in-flight encodes before returning deferred compositor buffers.
-		// Note: `encoder.flush()` (PixelForge's `FreeSlots::wait_all`) has no
-		// deadline and waits until all slots return or the encoder errors.
-		// `FAILED_FLUSH_DRAIN_TIMEOUT` applies ONLY to the per-buffer fallback
-		// semaphore check after `flush()` returns `Err`; a timeout alone never
-		// establishes that the compositor can safely reuse a buffer, so any
-		// unconfirmed buffers remain retained.
-		match self.deferred_releases.drain_on_exit(
-			|| self.encoder.flush(),
-			|import| {
-				import
-					.wait_released_with_timeout(FAILED_FLUSH_DRAIN_TIMEOUT, || false)
-					.map(|outcome| outcome == ReleaseWaitOutcome::Released)
-			},
-		) {
-			DrainResult::AllReleased => {},
-			DrainResult::FlushFailedAllConfirmed { flush_error } => {
-				tracing::warn!(
-					"Failed to flush encoder ({flush_error}), but all deferred buffers confirmed GPU release."
-				);
-			},
-			DrainResult::FlushFailedUnreleased {
-				flush_error,
-				unreleased,
-			} => {
-				tracing::error!(
-					unreleased_buffers = unreleased.len(),
-					"Failed to flush encoder ({flush_error}) and could not confirm GPU release for {} deferred \
-					 compositor buffer(s); retaining ownership to avoid returning in-use buffers to the compositor.",
-					unreleased.len()
-				);
-				std::mem::forget(unreleased);
-			},
+		// Drain in-flight encodes, so every packet reaches the consumer.
+		if let Err(e) = self.encoder.flush() {
+			tracing::warn!("Failed to flush encoder: {e}");
 		}
-		loop_result
+		Ok(())
 	}
 
 	fn request_key_frame(&mut self) {
@@ -625,19 +577,9 @@ impl<'a> EncodeLoop<'a> {
 
 	/// Encode a captured frame. A frame that cannot be used is dropped. Breaks when the consumer is
 	/// gone.
-	fn encode(
-		&mut self,
-		frame: Arc<ferriscope::Frame>,
-		stop: &ShutdownManager<SessionShutdownReason>,
-	) -> Result<ControlFlow<()>, String> {
+	fn encode(&mut self, frame: Arc<ferriscope::Frame>) -> Result<ControlFlow<()>, String> {
 		self.live.counters.captured(frame.info.sequence);
 		self.budget_frame(Instant::now());
-		self.deferred_releases
-			.reclaim_ready(|import| import.try_poll_released());
-		if !self.deferred_releases.can_admit() {
-			self.capture_rejects_total += 1;
-			return Ok(ControlFlow::Continue(()));
-		}
 		if !self.admits_frame() {
 			self.capture_rejects_total += 1;
 			return Ok(ControlFlow::Continue(()));
@@ -693,42 +635,16 @@ impl<'a> EncodeLoop<'a> {
 				self.recovery_due = false;
 				let consumer_there = self.encoded.send(context, packet);
 
-				// Timing instrumentation: measure the post-submit release wait
-				// independently of the release / shutdown policy below so the
-				// same telemetry works against unchanged `SourceImage::wait_released()`
-				// or bounded deferred-release waits.
-				let (release_wait_elapsed, release_result) = measure_release_wait(release_wait_tx, || {
-					import.wait_released(|| stop.is_shutdown_triggered())
-				});
-
-				// Release & shutdown policy: the encoder reads the frame after `submit`
-				// returns. Dropping the frame returns its buffer to the compositor, so
-				// buffers that do not confirm release inline stay pinned until GPU
-				// completion is established (a timeout alone never proves safe reuse).
-				match &release_result {
-					Ok(ReleaseWaitOutcome::Released) => {
-						if inject_hdr {
-							self.measure_light(&import, content);
-						}
-					},
-					Ok(outcome) => {
-						tracing::warn!(
-							?outcome,
-							elapsed_us = release_wait_elapsed.as_micros() as u64,
-							"DMA-BUF release wait ended early; deferring buffer return until GPU release is confirmed"
-						);
-					},
-					Err(e) => {
-						tracing::warn!("Failed to wait for the encoder to read a frame: {e}");
-					},
+				// The encoder reads the frame after `submit` returns. Once it has, dropping the
+				// frame returns its buffer to the compositor. The encode itself is already queued,
+				// so this wait does not delay the frame; it is the colour conversion, well under a
+				// frame interval.
+				let (_, release_result) = measure_release_wait(release_wait_tx, || import.source().wait_released());
+				if let Err(e) = release_result {
+					tracing::warn!("Failed to wait for the encoder to read a frame: {e}");
+				} else if inject_hdr {
+					self.measure_light(&import, content);
 				}
-				self.deferred_releases.record_release(frame, import, release_result)?;
-
-				if !self.key_frame_due {
-					self.last_frame_at = Instant::now();
-				}
-				self.has_encoded = true;
-
 				if !consumer_there {
 					return Ok(ControlFlow::Break(()));
 				}
@@ -739,6 +655,10 @@ impl<'a> EncodeLoop<'a> {
 			Err(e) => tracing::warn!("Failed to encode frame: {e}"),
 		}
 
+		if !self.key_frame_due {
+			self.last_frame_at = Instant::now();
+		}
+		self.has_encoded = true;
 		Ok(ControlFlow::Continue(()))
 	}
 
@@ -938,8 +858,7 @@ impl<'a> EncodeLoop<'a> {
 
 /// Measure a post-submit DMA-BUF release wait and deliver the duration over
 /// `release_wait_tx`. Kept generic over the wait result so timing telemetry
-/// stays independent of whether the caller uses unchanged
-/// `SourceImage::wait_released()` or bounded deferred-release ownership.
+/// stays independent of the underlying release-wait implementation.
 fn measure_release_wait<T>(release_wait_tx: oneshot::Sender<Duration>, wait: impl FnOnce() -> T) -> (Duration, T) {
 	let started = Instant::now();
 	let outcome = wait();
