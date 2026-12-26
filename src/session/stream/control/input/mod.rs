@@ -207,6 +207,19 @@ fn can_coalesce_update(prev: &GamepadUpdate, next: &GamepadUpdate) -> bool {
 		&& trigger_transition_state(prev.right_trigger()) == trigger_transition_state(next.right_trigger())
 }
 
+fn is_replaceable_aux_input(event: &InputEvent) -> bool {
+	matches!(
+		event,
+		InputEvent::GamepadMotion(_)
+			| InputEvent::GamepadBattery(_)
+			| InputEvent::PadSound(PadSoundMessage::Microphone { .. })
+	)
+}
+
+fn is_replaceable_aux(event: &GamepadQueueEvent) -> bool {
+	matches!(event, GamepadQueueEvent::Input(input) if is_replaceable_aux_input(input))
+}
+
 struct GamepadQueueState {
 	entries: VecDeque<QueueEntry>,
 	slot_updates: [usize; MAX_GAMEPAD_SLOTS],
@@ -216,6 +229,8 @@ struct GamepadQueueState {
 	latest_identity: [Option<ControllerIdentity>; MAX_GAMEPAD_SLOTS],
 	latest_info: [Option<GamepadInfo>; MAX_GAMEPAD_SLOTS],
 	latest_update: [Option<GamepadUpdate>; MAX_GAMEPAD_SLOTS],
+	touch_resync_mask: u16,
+	touch_resync_feedback: Option<mpsc::Sender<FeedbackCommand>>,
 	closed: bool,
 }
 
@@ -230,11 +245,30 @@ impl GamepadQueueState {
 			latest_identity: [None; MAX_GAMEPAD_SLOTS],
 			latest_info: [const { None }; MAX_GAMEPAD_SLOTS],
 			latest_update: [const { None }; MAX_GAMEPAD_SLOTS],
+			touch_resync_mask: 0,
+			touch_resync_feedback: None,
 			closed: false,
 		}
 	}
 
 	fn pop_front(&mut self) -> Option<QueueEntry> {
+		if self.touch_resync_mask != 0 {
+			let slot = self.touch_resync_mask.trailing_zeros() as u8;
+			self.touch_resync_mask &= !(1u16 << slot);
+			let feedback = if self.touch_resync_mask == 0 {
+				self.touch_resync_feedback.take()
+			} else {
+				self.touch_resync_feedback.clone()
+			};
+			if let Some(feedback) = feedback {
+				return Some(QueueEntry {
+					event: GamepadQueueEvent::Input(InputEvent::GamepadTouch(GamepadTouch::cancel_all(slot))),
+					feedback,
+					kind: QueueEntryKind::Aux,
+				});
+			}
+		}
+
 		let entry = self.entries.pop_front()?;
 		match entry.kind {
 			QueueEntryKind::Update { slot } => {
@@ -251,11 +285,52 @@ impl GamepadQueueState {
 	}
 
 	fn push_aux(&mut self, event: InputEvent, feedback: mpsc::Sender<FeedbackCommand>) {
-		if self.aux_events >= MAX_QUEUED_AUX_EVENTS
-			&& let Some(pos) = self.entries.iter().position(|e| e.kind == QueueEntryKind::Aux)
-		{
-			self.entries.remove(pos);
-			self.aux_events = self.aux_events.saturating_sub(1);
+		if self.aux_events >= MAX_QUEUED_AUX_EVENTS {
+			if let Some(pos) = self
+				.entries
+				.iter()
+				.position(|e| e.kind == QueueEntryKind::Aux && is_replaceable_aux(&e.event))
+			{
+				self.entries.remove(pos);
+				self.aux_events = self.aux_events.saturating_sub(1);
+			} else if is_replaceable_aux_input(&event) {
+				// All queued aux slots hold non-replaceable events (such as touch transitions);
+				// drop the incoming replaceable sample rather than evicting touch state.
+				return;
+			} else {
+				let evict_pos = self
+					.entries
+					.iter()
+					.position(|e| {
+						e.kind == QueueEntryKind::Aux
+							&& !matches!(e.event, GamepadQueueEvent::Input(InputEvent::GamepadTouch(_)))
+					})
+					.or_else(|| {
+						self.entries.iter().position(|e| {
+							e.kind == QueueEntryKind::Aux
+								&& matches!(
+									&e.event,
+									GamepadQueueEvent::Input(InputEvent::GamepadTouch(touch)) if touch.is_replaceable()
+								)
+						})
+					})
+					.or_else(|| self.entries.iter().position(|e| e.kind == QueueEntryKind::Aux));
+
+				if let Some(pos) = evict_pos {
+					let removed = self.entries.remove(pos);
+					self.aux_events = self.aux_events.saturating_sub(1);
+					if let Some(QueueEntry {
+						event: GamepadQueueEvent::Input(InputEvent::GamepadTouch(touch)),
+						..
+					}) = removed
+						&& !touch.is_replaceable()
+						&& (touch.index as usize) < MAX_GAMEPAD_SLOTS
+					{
+						self.touch_resync_mask |= 1u16 << touch.index;
+						self.touch_resync_feedback = Some(feedback.clone());
+					}
+				}
+			}
 		}
 		self.entries.push_back(QueueEntry {
 			event: GamepadQueueEvent::Input(event),
@@ -292,6 +367,7 @@ impl GamepadQueueState {
 	) {
 		let mut reset_mask = incoming_affected_mask;
 		let mut dirty_update_mask = incoming_dirty_mask;
+		let mut dropped_touch_mask = 0u16;
 		for entry in &self.entries {
 			match entry.kind {
 				QueueEntryKind::Lifecycle { affected_mask } => {
@@ -305,7 +381,14 @@ impl GamepadQueueState {
 				QueueEntryKind::Update { slot } => {
 					dirty_update_mask |= 1 << slot;
 				},
-				QueueEntryKind::Aux => {},
+				QueueEntryKind::Aux => {
+					if let GamepadQueueEvent::Input(InputEvent::GamepadTouch(touch)) = &entry.event
+						&& !touch.is_replaceable()
+						&& (touch.index as usize) < MAX_GAMEPAD_SLOTS
+					{
+						dropped_touch_mask |= 1u16 << touch.index;
+					}
+				},
 			}
 		}
 
@@ -320,6 +403,14 @@ impl GamepadQueueState {
 		self.slot_updates = [0; MAX_GAMEPAD_SLOTS];
 		self.lifecycle_events = 0;
 		self.aux_events = 0;
+		self.touch_resync_mask &= !reset_mask;
+		let unaffected_touch_mask = dropped_touch_mask & !reset_mask;
+		if unaffected_touch_mask != 0 {
+			self.touch_resync_mask |= unaffected_touch_mask;
+			self.touch_resync_feedback = Some(feedback.clone());
+		} else if self.touch_resync_mask == 0 {
+			self.touch_resync_feedback = None;
+		}
 
 		self.entries.push_back(QueueEntry {
 			event: GamepadQueueEvent::Resync { reset_mask },
@@ -1726,6 +1817,19 @@ mod tests {
 		super::GamepadMotion::from_bytes(&bytes).unwrap()
 	}
 
+	fn make_gamepad_touch(index: u8, event_type: u8, pointer_id: u32, x: f32, y: f32) -> super::GamepadTouch {
+		let mut bytes = Vec::with_capacity(20);
+		bytes.push(index);
+		bytes.push(event_type);
+		bytes.push(0); // reserved
+		bytes.push(0); // touchpad
+		bytes.extend_from_slice(&pointer_id.to_le_bytes());
+		bytes.extend_from_slice(&x.to_le_bytes());
+		bytes.extend_from_slice(&y.to_le_bytes());
+		bytes.extend_from_slice(&1.0f32.to_le_bytes());
+		super::GamepadTouch::from_bytes(&bytes).unwrap()
+	}
+
 	#[tokio::test]
 	async fn gamepad_queue_coalesces_analog_burst_in_place() {
 		let queue = super::GamepadEventQueue::new();
@@ -2079,5 +2183,147 @@ mod tests {
 		assert_eq!(base_received, burst_len as usize);
 		// Initial auto-connect lifecycle event + 1 coalesced steady-state update = 2 entries.
 		assert_eq!(cand_received, 2);
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_retains_touch_release_and_cancel_all_under_motion_saturation() {
+		let layout = super::gamepad::TouchLayout::new(super::virtual_pad::ProfileKind::DualSense, false);
+
+		for &(release_name, release_type) in &[
+			("UP", super::GamepadTouch::UP),
+			("CANCEL_ALL", super::GamepadTouch::CANCEL_ALL),
+		] {
+			for &motion_count in &[super::MAX_QUEUED_AUX_EVENTS - 1, super::MAX_QUEUED_AUX_EVENTS] {
+				let queue = super::GamepadEventQueue::new();
+				let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+				let mut pad = super::virtual_pad::PadState::default();
+				let mut next_touch_id = 0u8;
+
+				// Connect pad and consume DOWN so contact 0 is active on the virtual pad.
+				queue
+					.push(InputEvent::GamepadInfo(make_gamepad_info(0)), feedback_tx.clone())
+					.unwrap();
+				let _ = queue.pop().await;
+
+				queue
+					.push(
+						InputEvent::GamepadTouch(make_gamepad_touch(0, super::GamepadTouch::DOWN, 0, 0.5, 0.5)),
+						feedback_tx.clone(),
+					)
+					.unwrap();
+				let Some((super::GamepadQueueEvent::Input(InputEvent::GamepadTouch(down)), _)) = queue.pop().await
+				else {
+					panic!("{release_name} ({motion_count} motions): expected DOWN");
+				};
+				layout.apply_to_pad_state(&down, &mut next_touch_id, &mut pad);
+				assert!(
+					pad.touch[0].active,
+					"{release_name} ({motion_count} motions): contact must be active after DOWN"
+				);
+
+				// Queue release (UP or CANCEL_ALL) followed by 63 or 64 motion samples before the next drain.
+				queue
+					.push(
+						InputEvent::GamepadTouch(make_gamepad_touch(0, release_type, 0, 0.5, 0.5)),
+						feedback_tx.clone(),
+					)
+					.unwrap();
+				for i in 0..motion_count {
+					queue
+						.push(
+							InputEvent::GamepadMotion(make_gamepad_motion(0, i as f32)),
+							feedback_tx.clone(),
+						)
+						.unwrap();
+				}
+
+				{
+					let state = queue.state.lock().unwrap();
+					assert_eq!(state.aux_events, super::MAX_QUEUED_AUX_EVENTS);
+				}
+
+				queue.close();
+				while let Some((event, _)) = queue.pop().await {
+					if let super::GamepadQueueEvent::Input(InputEvent::GamepadTouch(touch)) = event {
+						layout.apply_to_pad_state(&touch, &mut next_touch_id, &mut pad);
+					}
+				}
+
+				assert!(
+					!pad.touch[0].active,
+					"{release_name} ({motion_count} motions): final contact must be inactive after drain"
+				);
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_resynchronizes_touch_state_on_non_replaceable_touch_overflow() {
+		let layout = super::gamepad::TouchLayout::new(super::virtual_pad::ProfileKind::DualSense, false);
+		let queue = super::GamepadEventQueue::new();
+		let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+		let mut pad = super::virtual_pad::PadState::default();
+		let mut next_touch_id = 0u8;
+
+		// Consume DOWN on pointer 0 so contact 0 is active.
+		queue
+			.push(
+				InputEvent::GamepadTouch(make_gamepad_touch(0, super::GamepadTouch::DOWN, 0, 0.25, 0.5)),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+		let Some((super::GamepadQueueEvent::Input(InputEvent::GamepadTouch(down)), _)) = queue.pop().await else {
+			panic!("expected DOWN");
+		};
+		layout.apply_to_pad_state(&down, &mut next_touch_id, &mut pad);
+		assert!(pad.touch[0].active);
+
+		// Queue UP on pointer 0, then overflow the aux queue with non-replaceable DOWN/UP transitions
+		// on pointer 1 so UP on pointer 0 is evicted.
+		queue
+			.push(
+				InputEvent::GamepadTouch(make_gamepad_touch(0, super::GamepadTouch::UP, 0, 0.25, 0.5)),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+		for i in 0..super::MAX_QUEUED_AUX_EVENTS {
+			let event_type = if i % 2 == 0 {
+				super::GamepadTouch::DOWN
+			} else {
+				super::GamepadTouch::UP
+			};
+			queue
+				.push(
+					InputEvent::GamepadTouch(make_gamepad_touch(0, event_type, 1, 0.75, 0.5)),
+					feedback_tx.clone(),
+				)
+				.unwrap();
+		}
+
+		// A subsequent motion sample must not evict any queued touch transition either.
+		queue
+			.push(
+				InputEvent::GamepadMotion(make_gamepad_motion(0, 1.0)),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+
+		{
+			let state = queue.state.lock().unwrap();
+			assert_eq!(state.aux_events, super::MAX_QUEUED_AUX_EVENTS);
+		}
+
+		queue.close();
+		while let Some((event, _)) = queue.pop().await {
+			if let super::GamepadQueueEvent::Input(InputEvent::GamepadTouch(touch)) = event {
+				layout.apply_to_pad_state(&touch, &mut next_touch_id, &mut pad);
+			}
+		}
+
+		assert!(
+			!pad.touch[0].active,
+			"evicted pointer 0 UP must be resynchronized via CANCEL_ALL so contact 0 ends inactive"
+		);
+		assert!(!pad.touch[1].active, "pointer 1 ended on UP and must also be inactive");
 	}
 }

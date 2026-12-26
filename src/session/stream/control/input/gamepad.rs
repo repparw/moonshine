@@ -299,6 +299,32 @@ pub(crate) struct GamepadTouch {
 }
 
 impl GamepadTouch {
+	pub(crate) const DOWN: u8 = 0x01;
+	pub(crate) const UP: u8 = 0x02;
+	pub(crate) const MOVE: u8 = 0x03;
+	pub(crate) const CANCEL: u8 = 0x04;
+	pub(crate) const HOVER_LEAVE: u8 = 0x06;
+	pub(crate) const CANCEL_ALL: u8 = 0x07;
+
+	pub(crate) fn is_replaceable(&self) -> bool {
+		!matches!(
+			self.event_type,
+			Self::DOWN | Self::UP | Self::CANCEL | Self::HOVER_LEAVE | Self::CANCEL_ALL
+		)
+	}
+
+	pub(crate) fn cancel_all(index: u8) -> Self {
+		Self {
+			index,
+			event_type: Self::CANCEL_ALL,
+			touchpad: 0,
+			pointer_id: 0,
+			x: 0.0,
+			y: 0.0,
+			_pressure: 0.0,
+		}
+	}
+
 	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
 		const EXPECTED_SIZE: usize =
 			std::mem::size_of::<u8>()    // index
@@ -727,7 +753,7 @@ pub(crate) struct Gamepad {
 
 /// Where the client's touches go on the virtual pad's touch points ([`PadState::touch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TouchLayout {
+pub(super) enum TouchLayout {
 	/// Each finger (pointer 0 and 1) has its own point on the whole touchpad.
 	Fingers,
 	/// Two touchpads on a pad with one: the left one is the touchpad's left half, the right one
@@ -739,7 +765,7 @@ enum TouchLayout {
 }
 
 impl TouchLayout {
-	fn new(profile: ProfileKind, dual_touchpad: bool) -> Self {
+	pub(super) fn new(profile: ProfileKind, dual_touchpad: bool) -> Self {
 		match profile {
 			ProfileKind::SteamController => Self::Trackpads { dual: dual_touchpad },
 			_ if dual_touchpad => Self::Halves,
@@ -763,6 +789,43 @@ impl TouchLayout {
 			},
 			Self::Trackpads { dual: false } => (finger == 0).then_some((0, touch.x)),
 		}
+	}
+
+	pub(super) fn apply_to_pad_state(
+		self,
+		touch: &GamepadTouch,
+		next_touch_id: &mut u8,
+		state: &mut virtual_pad::PadState,
+	) {
+		let pressed = match touch.event_type {
+			GamepadTouch::DOWN | GamepadTouch::MOVE => true,
+			GamepadTouch::UP | GamepadTouch::CANCEL | GamepadTouch::HOVER_LEAVE => false,
+			GamepadTouch::CANCEL_ALL => {
+				state.touch.iter_mut().for_each(|point| point.active = false);
+				return;
+			},
+			// Hover and button-only events do not touch the pad.
+			_ => return,
+		};
+		let Some((slot, x)) = self.place(touch) else {
+			return;
+		};
+		let point = &mut state.touch[slot];
+		if !pressed {
+			point.active = false;
+			return;
+		}
+		if !point.active {
+			// A new contact gets a new number.
+			*next_touch_id = (*next_touch_id + 1) & 0x7F;
+			point.id = *next_touch_id;
+		}
+		*point = TouchPoint {
+			id: point.id,
+			active: true,
+			x,
+			y: touch.y,
+		};
 	}
 }
 
@@ -885,47 +948,10 @@ impl Gamepad {
 	}
 
 	pub fn touch(&mut self, touch: &GamepadTouch) {
-		// The touch event types.
-		const DOWN: u8 = 0x01;
-		const UP: u8 = 0x02;
-		const MOVE: u8 = 0x03;
-		const CANCEL: u8 = 0x04;
-		const HOVER_LEAVE: u8 = 0x06;
-		const CANCEL_ALL: u8 = 0x07;
-
-		let pressed = match touch.event_type {
-			DOWN | MOVE => true,
-			UP | CANCEL | HOVER_LEAVE => false,
-			CANCEL_ALL => {
-				self.pad
-					.update(|state| state.touch.iter_mut().for_each(|point| point.active = false));
-				return;
-			},
-			// Hover and button-only events do not touch the pad.
-			_ => return,
-		};
-		let Some((slot, x)) = self.touch_layout.place(touch) else {
-			return;
-		};
+		let layout = self.touch_layout;
 		let next_touch_id = &mut self.next_touch_id;
-		self.pad.update(|state| {
-			let point = &mut state.touch[slot];
-			if !pressed {
-				point.active = false;
-				return;
-			}
-			if !point.active {
-				// A new contact gets a new number.
-				*next_touch_id = (*next_touch_id + 1) & 0x7F;
-				point.id = *next_touch_id;
-			}
-			*point = TouchPoint {
-				id: point.id,
-				active: true,
-				x,
-				y: touch.y,
-			};
-		});
+		self.pad
+			.update(|state| layout.apply_to_pad_state(touch, next_touch_id, state));
 	}
 
 	pub fn set_motion(&self, motion: &GamepadMotion) {
