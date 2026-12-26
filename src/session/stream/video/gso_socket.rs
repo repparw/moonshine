@@ -25,29 +25,40 @@ fn usable_send_buffer(reported: usize) -> usize {
 	reported / 2
 }
 
-/// Readiness-aware raw-I/O surface shared by `UdpSocket` in production and
+/// Readiness-aware raw-I/O primitives shared by `UdpSocket` in production and
 /// `UnixDatagram` in deterministic backpressure tests.
 trait WritableSocket {
-	async fn async_io_writable<R>(&self, f: impl FnMut() -> std::io::Result<R>) -> std::io::Result<R>;
+	async fn writable(&self) -> std::io::Result<()>;
+	fn try_io_writable<R>(&self, f: impl FnOnce() -> std::io::Result<R>) -> std::io::Result<R>;
 }
 
 impl WritableSocket for UdpSocket {
-	async fn async_io_writable<R>(&self, f: impl FnMut() -> std::io::Result<R>) -> std::io::Result<R> {
-		self.async_io(tokio::io::Interest::WRITABLE, f).await
+	async fn writable(&self) -> std::io::Result<()> {
+		self.writable().await
+	}
+
+	fn try_io_writable<R>(&self, f: impl FnOnce() -> std::io::Result<R>) -> std::io::Result<R> {
+		self.try_io(tokio::io::Interest::WRITABLE, f)
 	}
 }
 
 /// Retry a raw non-blocking send until it completes or fails with a non-`WouldBlock` error.
 ///
-/// Uses Tokio's readiness-aware raw-I/O wrapper: a GSO send can return `WouldBlock`
-/// when the socket buffer is full, and `async_io` clears stale writable readiness
-/// before waiting again. Simply awaiting `writable()` after a raw `try_send` would
-/// spin on that flag.
+/// Uses Tokio's readiness-aware raw-I/O primitives (`writable` + `try_io`): a GSO send can
+/// return `WouldBlock` when the socket buffer is full, and `try_io` clears stale writable
+/// readiness before awaiting `writable()` again. Simply awaiting `writable()` after a raw
+/// `try_send` would spin on that flag.
 async fn send_when_writable<S: WritableSocket, R>(
 	socket: &S,
-	try_send: impl FnMut() -> std::io::Result<R>,
+	mut try_send: impl FnMut() -> std::io::Result<R>,
 ) -> std::io::Result<R> {
-	socket.async_io_writable(try_send).await
+	loop {
+		socket.writable().await?;
+		match socket.try_io_writable(&mut try_send) {
+			Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+			other => return other,
+		}
+	}
 }
 
 /// UDP socket for the video stream, with Generic Segmentation Offload.
@@ -207,8 +218,12 @@ mod tests {
 	use super::*;
 
 	impl WritableSocket for tokio::net::UnixDatagram {
-		async fn async_io_writable<R>(&self, f: impl FnMut() -> std::io::Result<R>) -> std::io::Result<R> {
-			self.async_io(tokio::io::Interest::WRITABLE, f).await
+		async fn writable(&self) -> std::io::Result<()> {
+			self.writable().await
+		}
+
+		fn try_io_writable<R>(&self, f: impl FnOnce() -> std::io::Result<R>) -> std::io::Result<R> {
+			self.try_io(tokio::io::Interest::WRITABLE, f)
 		}
 	}
 
@@ -273,6 +288,66 @@ mod tests {
 		}
 	}
 
+	/// Exercises the production `UdpSocket` path of `send_when_writable` with a controlled
+	/// first `WouldBlock` to verify `UdpSocket`'s `WritableSocket` impl clears stale
+	/// writability and parks without spinning.
+	#[tokio::test(flavor = "current_thread")]
+	async fn send_when_writable_on_udp_socket_clears_stale_writability_without_spinning() {
+		let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		// Prime Tokio's cached WRITABLE readiness flag.
+		socket.writable().await.unwrap();
+
+		let attempts = Arc::new(AtomicUsize::new(0));
+		let would_blocks = Arc::new(AtomicUsize::new(0));
+		let (first_wouldblock_tx, first_wouldblock_rx) = tokio::sync::oneshot::channel::<()>();
+
+		let send_task = tokio::spawn({
+			let attempts = Arc::clone(&attempts);
+			let would_blocks = Arc::clone(&would_blocks);
+			async move {
+				let mut first_wouldblock_tx = Some(first_wouldblock_tx);
+				send_when_writable(&socket, || {
+					let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+					assert!(
+						attempt <= 64,
+						"send_when_writable spun on UdpSocket stale WRITABLE readiness ({attempt} attempts)"
+					);
+					if attempt == 1 {
+						would_blocks.fetch_add(1, Ordering::SeqCst);
+						if let Some(signal) = first_wouldblock_tx.take() {
+							let _ = signal.send(());
+						}
+						Err(std::io::Error::from(ErrorKind::WouldBlock))
+					} else {
+						Ok(())
+					}
+				})
+				.await
+			}
+		});
+
+		first_wouldblock_rx.await.unwrap();
+		tokio::task::yield_now().await;
+
+		assert!(
+			!send_task.is_finished(),
+			"UdpSocket send task must park after clearing stale WRITABLE readiness"
+		);
+		assert_eq!(
+			attempts.load(Ordering::SeqCst),
+			1,
+			"UdpSocket must attempt only once before parking on WouldBlock"
+		);
+		assert_eq!(
+			would_blocks.load(Ordering::SeqCst),
+			1,
+			"UdpSocket must observe the controlled WouldBlock"
+		);
+
+		send_task.abort();
+		let _ = send_task.await;
+	}
+
 	/// Verifies `send_when_writable` (the production GSO retry helper): a raw send bypassing
 	/// Tokio leaves `WRITABLE` readiness stale, and `send_when_writable` must clear that stale
 	/// readiness on `WouldBlock`, park without spinning, and deliver once writable.
@@ -303,12 +378,14 @@ mod tests {
 		let target_payload = vec![0x5Au8; 1024];
 		let attempts = Arc::new(AtomicUsize::new(0));
 		let would_blocks = Arc::new(AtomicUsize::new(0));
+		let (first_wouldblock_tx, first_wouldblock_rx) = tokio::sync::oneshot::channel::<()>();
 
 		let send_task = tokio::spawn({
 			let attempts = Arc::clone(&attempts);
 			let would_blocks = Arc::clone(&would_blocks);
 			let payload = target_payload.clone();
 			async move {
+				let mut first_wouldblock_tx = Some(first_wouldblock_tx);
 				send_when_writable(&tx, || {
 					let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
 					assert!(
@@ -318,6 +395,9 @@ mod tests {
 					let result = socket2::SockRef::from(&tx).send(&payload);
 					if matches!(&result, Err(e) if e.kind() == ErrorKind::WouldBlock) {
 						would_blocks.fetch_add(1, Ordering::SeqCst);
+						if let Some(signal) = first_wouldblock_tx.take() {
+							let _ = signal.send(());
+						}
 					}
 					result
 				})
@@ -325,11 +405,10 @@ mod tests {
 			}
 		});
 
-		// Drive scheduler turns while the peer does not drain: async_io must stay parked
-		// after clearing stale WRITABLE readiness rather than busy-spinning.
-		for _ in 0..64 {
-			tokio::task::yield_now().await;
-		}
+		// Wait deterministically for the sender to observe its first WouldBlock, then yield
+		// once so any stale-readiness spin loop would re-enter while the peer has not drained.
+		first_wouldblock_rx.await.unwrap();
+		tokio::task::yield_now().await;
 		assert!(
 			!send_task.is_finished(),
 			"send task must stay parked while buffer is full"
@@ -419,9 +498,22 @@ mod tests {
 		// Linux AF_UNIX EPOLLOUT watermarks.
 		first_wouldblock_rx.await.unwrap();
 
+		let mut send_task = send_task;
+		let mut send_done = false;
 		let mut recv_buf = vec![0u8; PACKET_SIZE];
 		for expected_seq in 0..BURST_PACKETS {
-			let len = rx.recv(&mut recv_buf).await.unwrap();
+			let len = if send_done {
+				rx.recv(&mut recv_buf).await.unwrap()
+			} else {
+				tokio::select! {
+					res = rx.recv(&mut recv_buf) => res.unwrap(),
+					join = &mut send_task => {
+						join.unwrap();
+						send_done = true;
+						rx.recv(&mut recv_buf).await.unwrap()
+					}
+				}
+			};
 			assert_eq!(len, PACKET_SIZE);
 			let seq = u32::from_be_bytes(recv_buf[..4].try_into().unwrap()) as usize;
 			assert_eq!(seq, expected_seq, "burst packets must arrive in order");
@@ -432,7 +524,9 @@ mod tests {
 			}
 		}
 
-		send_task.await.unwrap();
+		if !send_done {
+			send_task.await.unwrap();
+		}
 
 		let total_attempts = attempts.load(Ordering::SeqCst);
 		let total_would_blocks = would_blocks.load(Ordering::SeqCst);
