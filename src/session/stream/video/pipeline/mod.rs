@@ -3,6 +3,8 @@
 //! This module handles video encoding with pixelforge
 //! and packetization for network transmission.
 
+#[cfg(test)]
+mod consumer_tests;
 mod content_rate;
 mod dmabuf;
 mod encode_loop;
@@ -173,9 +175,11 @@ pub(crate) struct VideoPipeline {}
 /// A single frame's latency breakdown for periodic summary reporting.
 struct LatencySample {
 	channel_wait: std::time::Duration,
-	import: std::time::Duration,
+	fence_wait: std::time::Duration,
+	dmabuf_import: std::time::Duration,
 	convert: std::time::Duration,
 	submit: std::time::Duration,
+	release_wait: std::time::Duration,
 	consumer_queue: std::time::Duration,
 	encode_wait: std::time::Duration,
 	gpu_encode: Option<std::time::Duration>,
@@ -185,6 +189,7 @@ struct LatencySample {
 	total: std::time::Duration,
 	encoded_bytes: usize,
 	is_key_frame: bool,
+	capture_rejects: u64,
 }
 
 /// Log a summary of latency statistics over a batch of samples.
@@ -200,6 +205,7 @@ fn log_latency_summary(client: &str, samples: &[LatencySample], elapsed: std::ti
 	let elapsed_s = elapsed.as_secs_f64().max(f64::EPSILON);
 	let bytes_total: usize = samples.iter().map(|s| s.encoded_bytes).sum();
 	let keyframes = samples.iter().filter(|s| s.is_key_frame).count();
+	let capture_rejects: u64 = samples.iter().map(|s| s.capture_rejects).sum();
 
 	let mut totals: Vec<u64> = samples.iter().map(|s| s.total.as_micros() as u64).collect();
 	totals.sort_unstable();
@@ -207,14 +213,20 @@ fn log_latency_summary(client: &str, samples: &[LatencySample], elapsed: std::ti
 	let mut channel: Vec<u64> = samples.iter().map(|s| s.channel_wait.as_micros() as u64).collect();
 	channel.sort_unstable();
 
-	let mut imports: Vec<u64> = samples.iter().map(|s| s.import.as_micros() as u64).collect();
-	imports.sort_unstable();
+	let mut fence_waits: Vec<u64> = samples.iter().map(|s| s.fence_wait.as_micros() as u64).collect();
+	fence_waits.sort_unstable();
+
+	let mut dmabuf_imports: Vec<u64> = samples.iter().map(|s| s.dmabuf_import.as_micros() as u64).collect();
+	dmabuf_imports.sort_unstable();
 
 	let mut converts: Vec<u64> = samples.iter().map(|s| s.convert.as_micros() as u64).collect();
 	converts.sort_unstable();
 
 	let mut submits: Vec<u64> = samples.iter().map(|s| s.submit.as_micros() as u64).collect();
 	submits.sort_unstable();
+
+	let mut release_waits: Vec<u64> = samples.iter().map(|s| s.release_wait.as_micros() as u64).collect();
+	release_waits.sort_unstable();
 
 	let mut consumer_queues: Vec<u64> = samples.iter().map(|s| s.consumer_queue.as_micros() as u64).collect();
 	consumer_queues.sort_unstable();
@@ -255,19 +267,28 @@ fn log_latency_summary(client: &str, samples: &[LatencySample], elapsed: std::ti
 		fps = (n as f64 / elapsed_s).round() as u32,
 		bitrate_kbps = ((bytes_total * 8) as f64 / elapsed_s / 1000.0).round() as u64,
 		keyframes,
+		capture_rejects,
 		total_p50_us = p50(&totals),
 		total_p95_us = p95(&totals),
 		total_p99_us = p99(&totals),
 		channel_p50_us = p50(&channel),
 		channel_p95_us = p95(&channel),
 		channel_p99_us = p99(&channel),
-		import_p50_us = p50(&imports),
+		fence_wait_p50_us = p50(&fence_waits),
+		fence_wait_p95_us = p95(&fence_waits),
+		fence_wait_p99_us = p99(&fence_waits),
+		dmabuf_import_p50_us = p50(&dmabuf_imports),
+		dmabuf_import_p95_us = p95(&dmabuf_imports),
+		dmabuf_import_p99_us = p99(&dmabuf_imports),
 		convert_p50_us = p50(&converts),
 		convert_p95_us = p95(&converts),
 		convert_p99_us = p99(&converts),
 		submit_p50_us = p50(&submits),
 		submit_p95_us = p95(&submits),
 		submit_p99_us = p99(&submits),
+		release_wait_p50_us = p50(&release_waits),
+		release_wait_p95_us = p95(&release_waits),
+		release_wait_p99_us = p99(&release_waits),
 		consumer_queue_p50_us = p50(&consumer_queues),
 		consumer_queue_p95_us = p95(&consumer_queues),
 		consumer_queue_p99_us = p99(&consumer_queues),
@@ -299,10 +320,14 @@ struct FrameContext {
 	sequence: Option<u64>,
 	/// Pre-encode latency breakdown measured on the encoding thread.
 	channel_wait: std::time::Duration,
-	import: std::time::Duration,
+	fence_wait: std::time::Duration,
+	dmabuf_import: std::time::Duration,
 	convert: std::time::Duration,
 	/// Time spent in the `submit` call.
 	submit: std::time::Duration,
+	/// Post-submit GPU release wait duration, delivered asynchronously after
+	/// `wait_released` completes so the consumer does not block before sending.
+	release_wait_rx: Option<tokio::sync::oneshot::Receiver<std::time::Duration>>,
 	/// When the submit call returned and the frame was ready for packet consumption.
 	submitted_at: std::time::Instant,
 	/// Whether HDR SEI metadata should be injected on key frames for this frame
@@ -312,10 +337,13 @@ struct FrameContext {
 	hdr_metadata: Option<HdrMetadata>,
 	/// The color space of the captured frame; `None` for the IDR re-encode path.
 	content: Option<FrameColorSpace>,
+	/// Monotonic total of captured frames rejected before encode up to this submission.
+	capture_rejects_total: u64,
 }
 
 /// Message from the encoding thread to the packet consumer thread, in
 /// submission order.
+#[allow(clippy::large_enum_variant)]
 enum ConsumerMessage {
 	/// A submitted frame's context together with the [`PendingPacket`] that
 	/// resolves with its encoded packet. Awaiting it yields the packet
@@ -431,6 +459,8 @@ async fn run_packet_consumer(
 	let mut dynamic_metadata = dynamic_hdr(&ctx).map(DynamicMetadata::new);
 	// When the DVR last asked for a keyframe.
 	let mut dvr_asked: Option<std::time::Instant> = None;
+	// Monotonic capture-reject total already accounted for in emitted FrameStats.
+	let mut last_emitted_capture_rejects = 0u64;
 
 	// Driven by the message channel: one `Frame` per submitted frame. When the
 	// encoding thread drops its sender, this loop ends after the last frame.
@@ -639,20 +669,35 @@ async fn run_packet_consumer(
 		let send_dur = t_sent - t_packetized;
 		let total = t_sent.duration_since(frame_context.created_at);
 
+		// Collect the post-submit release wait duration after packet_tx.send so
+		// telemetry collection never delays packet transmission.
+		let release_wait_dur = match frame_context.release_wait_rx {
+			Some(rx) => rx.await.unwrap_or(std::time::Duration::ZERO),
+			None => std::time::Duration::ZERO,
+		};
+
+		let capture_rejects = frame_context
+			.capture_rejects_total
+			.saturating_sub(last_emitted_capture_rejects);
+		last_emitted_capture_rejects = last_emitted_capture_rejects.max(frame_context.capture_rejects_total);
+
 		// Warn on spike frames (total > frame interval) so they stand out.
 		if config.log_frame_spikes && total.as_micros() > frame_interval_us {
 			tracing::warn!(
 				total_us = total.as_micros() as u64,
 				channel_us = frame_context.channel_wait.as_micros() as u64,
-				import_us = frame_context.import.as_micros() as u64,
+				fence_wait_us = frame_context.fence_wait.as_micros() as u64,
+				dmabuf_import_us = frame_context.dmabuf_import.as_micros() as u64,
 				convert_us = frame_context.convert.as_micros() as u64,
 				submit_us = frame_context.submit.as_micros() as u64,
+				release_wait_us = release_wait_dur.as_micros() as u64,
 				consumer_queue_us = consumer_queue_dur.as_micros() as u64,
 				encode_wait_us = encode_wait_dur.as_micros() as u64,
 				packetize_us = packetize_dur.as_micros() as u64,
 				send_us = send_dur.as_micros() as u64,
 				encoded_bytes,
 				is_key_frame,
+				capture_rejects,
 				sequence = frame_context.sequence,
 				"SPIKE: frame latency exceeds {}us",
 				frame_interval_us
@@ -661,9 +706,11 @@ async fn run_packet_consumer(
 
 		latency_samples.push(LatencySample {
 			channel_wait: frame_context.channel_wait,
-			import: frame_context.import,
+			fence_wait: frame_context.fence_wait,
+			dmabuf_import: frame_context.dmabuf_import,
 			convert: frame_context.convert,
 			submit: frame_context.submit,
+			release_wait: release_wait_dur,
 			consumer_queue: consumer_queue_dur,
 			encode_wait: encode_wait_dur,
 			gpu_encode,
@@ -673,6 +720,7 @@ async fn run_packet_consumer(
 			total,
 			encoded_bytes,
 			is_key_frame,
+			capture_rejects,
 		});
 
 		stats_tx.frame(FrameStats {
@@ -680,9 +728,11 @@ async fn run_packet_consumer(
 			captured_at: std::time::SystemTime::now() - frame_context.created_at.elapsed(),
 			content: frame_context.content,
 			channel_wait: frame_context.channel_wait,
-			import: frame_context.import,
+			fence_wait: frame_context.fence_wait,
+			dmabuf_import: frame_context.dmabuf_import,
 			convert: frame_context.convert,
 			submit: frame_context.submit,
+			release_wait: release_wait_dur,
 			consumer_queue: consumer_queue_dur,
 			encode_wait: encode_wait_dur,
 			gpu_encode,
@@ -692,6 +742,7 @@ async fn run_packet_consumer(
 			total,
 			encoded_bytes,
 			is_key_frame,
+			capture_rejects,
 		});
 
 		// Periodic summary every 5 seconds.

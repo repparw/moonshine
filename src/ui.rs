@@ -667,7 +667,7 @@ fn micros(duration: std::time::Duration) -> u32 {
 fn frame_sample(frame: &FrameStats) -> FrameSample {
 	FrameSample {
 		wait_us: micros(frame.channel_wait),
-		import_us: micros(frame.import),
+		import_us: micros(frame.fence_wait + frame.dmabuf_import),
 		convert_us: micros(frame.convert),
 		encode_us: micros(frame.submit + frame.encode_wait),
 		packetize_us: micros(frame.packetize),

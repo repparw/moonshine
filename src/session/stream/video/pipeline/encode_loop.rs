@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use async_shutdown::ShutdownManager;
 use pixelforge::{Frame, PixelForgeError, RgbFormat, Source, VideoContext};
 use smithay::backend::allocator::Buffer;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::content_rate::ContentRate;
 use super::dmabuf::{CachedImport, DmaBufImporter, DmaBufPlane};
@@ -154,6 +154,11 @@ pub(super) struct EncodeLoop<'a> {
 
 	/// Imports the DMA-BUFs without a copy. Made for the first frame.
 	importer: Option<DmaBufImporter>,
+	/// Monotonic total of captured frames rejected before encode (backpressure
+	/// or import/fence error). Carried on every submitted `FrameContext` so the
+	/// consumer can take differences at `FrameStats` emission without losing
+	/// rejects when a submitted frame fails readback or packetization.
+	capture_rejects_total: u64,
 
 	/// The metadata of HDR content that declares none.
 	hdr_fallback: HdrMetadata,
@@ -211,6 +216,7 @@ impl<'a> EncodeLoop<'a> {
 			content_rate: ContentRate::new(shape.fps_millihz, now),
 			slow_game: SlowGame::new(frame_interval),
 			importer: None,
+			capture_rejects_total: 0,
 			hdr_fallback: HdrMetadata::fallback_for(ctx.display_luminance),
 			hdr_state: HdrModeState {
 				enabled: ctx.dynamic_range == VideoDynamicRange::Hdr,
@@ -505,13 +511,16 @@ impl<'a> EncodeLoop<'a> {
 					created_at: beat.unwrap_or(now).min(now),
 					sequence: None,
 					channel_wait: Duration::ZERO,
-					import: Duration::ZERO,
+					fence_wait: Duration::ZERO,
+					dmabuf_import: Duration::ZERO,
 					convert: Duration::ZERO,
 					submit: submitted_at.duration_since(now),
+					release_wait_rx: None,
 					submitted_at,
 					inject_hdr: injects_hdr(&self.encoder),
 					hdr_metadata: self.hdr_state.metadata.or(Some(self.hdr_fallback)),
 					content: None,
+					capture_rejects_total: self.capture_rejects_total,
 				};
 				self.numbers.next += 1;
 				self.live.counters.repeated();
@@ -572,15 +581,17 @@ impl<'a> EncodeLoop<'a> {
 		self.live.counters.captured(frame.info.sequence);
 		self.budget_frame(Instant::now());
 		if !self.admits_frame() {
+			self.capture_rejects_total += 1;
 			return Ok(ControlFlow::Continue(()));
 		}
 
 		let received_at = Instant::now();
 		let captured_at = frame.info.captured_at;
 		self.slow_game.picture(captured_at, received_at);
-		let (import, format) = match self.import(&frame) {
+		let (import, format, fence_wait, dmabuf_import) = match self.import(&frame) {
 			Ok(import) => import,
 			Err(e) => {
+				self.capture_rejects_total += 1;
 				tracing::warn!("Dropping frame: {e}");
 				return Ok(ControlFlow::Continue(()));
 			},
@@ -602,18 +613,22 @@ impl<'a> EncodeLoop<'a> {
 		match self.encoder.submit(Frame::image(import.source())) {
 			Ok(packet) => {
 				let submitted_at = Instant::now();
+				let (release_wait_tx, release_wait_rx) = oneshot::channel();
 				let inject_hdr = injects_hdr(&self.encoder);
 				let context = FrameContext {
 					created_at: captured_at,
 					sequence: Some(frame.info.sequence),
 					channel_wait: received_at.duration_since(captured_at),
-					import: imported_at.duration_since(received_at),
+					fence_wait,
+					dmabuf_import,
 					convert: configured_at.duration_since(imported_at),
 					submit: submitted_at.duration_since(configured_at),
+					release_wait_rx: Some(release_wait_rx),
 					submitted_at,
 					inject_hdr,
 					hdr_metadata: self.hdr_state.metadata.or(Some(self.hdr_fallback)),
 					content: Some(content),
+					capture_rejects_total: self.capture_rejects_total,
 				};
 				self.numbers.next += 1;
 				self.live.counters.submitted();
@@ -624,7 +639,8 @@ impl<'a> EncodeLoop<'a> {
 				// frame returns its buffer to the compositor. The encode itself is already queued,
 				// so this wait does not delay the frame; it is the colour conversion, well under a
 				// frame interval.
-				if let Err(e) = import.source().wait_released() {
+				let (_, release_result) = measure_release_wait(release_wait_tx, || import.source().wait_released());
+				if let Err(e) = release_result {
 					tracing::warn!("Failed to wait for the encoder to read a frame: {e}");
 				} else if inject_hdr {
 					self.measure_light(&import, content);
@@ -647,8 +663,11 @@ impl<'a> EncodeLoop<'a> {
 	}
 
 	/// Import a frame's DMA-BUF, once the compositor rendered it. The `Arc` keeps the image alive
-	/// while the encoder reads it.
-	fn import(&mut self, frame: &ferriscope::Frame) -> Result<(Arc<CachedImport>, RgbFormat), String> {
+	/// while the encoder reads it. Returns `(import, format, fence_wait, dmabuf_import)`.
+	fn import(
+		&mut self,
+		frame: &ferriscope::Frame,
+	) -> Result<(Arc<CachedImport>, RgbFormat, Duration, Duration), String> {
 		// ferriscope only delivers DMA-BUF frames to embedders.
 		let ferriscope::FrameData::DmaBuf(dmabuf_frame) = &frame.data;
 		let dmabuf = &dmabuf_frame.dmabuf;
@@ -669,11 +688,16 @@ impl<'a> EncodeLoop<'a> {
 		};
 
 		// `None` means the compositor's render was finished already.
-		if let Some(fence) = &dmabuf_frame.acquire_fence {
+		let fence_wait = if let Some(fence) = &dmabuf_frame.acquire_fence {
+			let started = Instant::now();
 			fence::wait_sync_file(fence.as_fd(), fence::FENCE_TIMEOUT).map_err(|e| e.to_string())?;
-		}
+			started.elapsed()
+		} else {
+			Duration::ZERO
+		};
 
 		// The planes borrow the frame's fds, which stay open until the frame is dropped.
+		let import_started = Instant::now();
 		let mut planes = [DmaBufPlane {
 			fd: 0,
 			offset: 0,
@@ -696,7 +720,8 @@ impl<'a> EncodeLoop<'a> {
 		let import = importer
 			.import_or_reuse(planes[0].fd, width, height, vk_format, planes)
 			.map_err(|e| format!("Failed to import DMA-BUF: {e}"))?;
-		Ok((import, format))
+		let dmabuf_import = import_started.elapsed();
+		Ok((import, format, fence_wait, dmabuf_import))
 	}
 
 	/// Make the encoder again for a frame of a new size, or of the size asked for with a new frame
@@ -831,6 +856,17 @@ impl<'a> EncodeLoop<'a> {
 	}
 }
 
+/// Measure a post-submit DMA-BUF release wait and deliver the duration over
+/// `release_wait_tx`. Kept generic over the wait result so timing telemetry
+/// stays independent of the underlying release-wait implementation.
+fn measure_release_wait<T>(release_wait_tx: oneshot::Sender<Duration>, wait: impl FnOnce() -> T) -> (Duration, T) {
+	let started = Instant::now();
+	let outcome = wait();
+	let elapsed = started.elapsed();
+	let _ = release_wait_tx.send(elapsed);
+	(elapsed, outcome)
+}
+
 /// The time between two frames at a rate in millihertz.
 fn interval(fps_millihz: u32) -> Duration {
 	Duration::from_secs_f64(1000.0 / f64::from(fps_millihz.max(1)))
@@ -838,7 +874,11 @@ fn interval(fps_millihz: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-	use super::FrameNumbers;
+	use std::time::Duration;
+
+	use tokio::sync::oneshot;
+
+	use super::{FrameNumbers, measure_release_wait};
 
 	#[test]
 	fn client_frame_numbers_map_to_display_order() {
@@ -872,5 +912,18 @@ mod tests {
 		assert!(!numbers.is_answered(12, 20));
 		// Loss from before the answered one.
 		assert!(!numbers.is_answered(8, 9));
+	}
+
+	#[test]
+	fn measure_release_wait_works_with_unchanged_wait_result() {
+		let (tx, mut rx) = oneshot::channel();
+		let (elapsed, outcome): (Duration, Result<(), &str>) = measure_release_wait(tx, || {
+			std::thread::sleep(Duration::from_millis(2));
+			Ok(())
+		});
+		assert_eq!(outcome, Ok(()));
+		let delivered = rx.try_recv().expect("release_wait duration must be sent");
+		assert_eq!(delivered, elapsed);
+		assert!(delivered >= Duration::from_millis(1));
 	}
 }

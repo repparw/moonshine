@@ -42,7 +42,7 @@ impl Frame {
 		Self {
 			at,
 			stages: [
-				us(stats.channel_wait + stats.import),
+				us(stats.channel_wait + stats.fence_wait + stats.dmabuf_import),
 				us(stats.convert + stats.submit),
 				us(stats.consumer_queue + stats.encode_wait),
 				us(stats.packetize),
