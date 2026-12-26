@@ -585,7 +585,7 @@ impl RtspServer {
 
 /// The Opus layouts of the DESCRIBE answer. The client's own `surround_params` replace the layout with
 /// the same channels.
-fn surround_param_lines(surround_params: Option<SurroundParams>) -> String {
+pub(crate) fn surround_param_lines(surround_params: Option<SurroundParams>) -> String {
 	let mut result = String::new();
 
 	// Emit surround-params for each Opus configuration.
