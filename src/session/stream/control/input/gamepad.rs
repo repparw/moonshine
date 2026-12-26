@@ -1,8 +1,9 @@
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use serde::{Deserialize, Serialize};
 use strum_macros::FromRepr;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use super::pad_sound::{self, PadSound, PadSoundConfig, PadSoundMessage};
 use super::virtual_pad::{self, Feedback, ProfileKind, TouchPoint, VirtualPad};
@@ -102,7 +103,7 @@ impl GamepadConfig {
 	}
 }
 
-#[derive(Debug, FromRepr)]
+#[derive(Clone, Copy, Debug, FromRepr)]
 #[repr(u8)]
 pub(crate) enum GamepadKind {
 	Unknown = 0x00,
@@ -150,7 +151,7 @@ enum GamepadCapability {
 	SteamSettings = 0x2000,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct GamepadInfo {
 	pub index: u8,
 	kind: GamepadKind,
@@ -298,6 +299,32 @@ pub(crate) struct GamepadTouch {
 }
 
 impl GamepadTouch {
+	pub(crate) const DOWN: u8 = 0x01;
+	pub(crate) const UP: u8 = 0x02;
+	pub(crate) const MOVE: u8 = 0x03;
+	pub(crate) const CANCEL: u8 = 0x04;
+	pub(crate) const HOVER_LEAVE: u8 = 0x06;
+	pub(crate) const CANCEL_ALL: u8 = 0x07;
+
+	pub(crate) fn is_replaceable(&self) -> bool {
+		!matches!(
+			self.event_type,
+			Self::DOWN | Self::UP | Self::CANCEL | Self::HOVER_LEAVE | Self::CANCEL_ALL
+		)
+	}
+
+	pub(crate) fn cancel_all(index: u8) -> Self {
+		Self {
+			index,
+			event_type: Self::CANCEL_ALL,
+			touchpad: 0,
+			pointer_id: 0,
+			x: 0.0,
+			y: 0.0,
+			_pressure: 0.0,
+		}
+	}
+
 	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
 		const EXPECTED_SIZE: usize =
 			std::mem::size_of::<u8>()    // index
@@ -331,7 +358,7 @@ impl GamepadTouch {
 	}
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct GamepadUpdate {
 	pub index: u16,
 	pub active_gamepad_mask: u16,
@@ -389,6 +416,21 @@ impl GamepadUpdate {
 
 	pub fn button_flags(&self) -> u32 {
 		self.button_flags
+	}
+
+	pub fn left_trigger(&self) -> u8 {
+		self.left_trigger
+	}
+
+	pub fn right_trigger(&self) -> u8 {
+		self.right_trigger
+	}
+
+	pub(crate) fn apply_to_pad_state(&self, state: &mut virtual_pad::PadState) {
+		state.left_stick = self.left_stick;
+		state.right_stick = self.right_stick;
+		state.left_trigger = self.left_trigger;
+		state.right_trigger = self.right_trigger;
 	}
 }
 
@@ -494,9 +536,210 @@ impl GamepadBattery {
 	}
 }
 
+const MAX_PENDING_EXTENSION_FEEDBACK: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplaceableFeedbackKey {
+	Rumble(u16),
+	RumbleTriggers(u16),
+	SetLed(u16),
+	TriggerEffect(u16),
+	EnableMotionEvent { id: u16, motion_type: u8 },
+}
+
+fn replaceable_feedback_key(command: &FeedbackCommand) -> Option<ReplaceableFeedbackKey> {
+	match command {
+		FeedbackCommand::Rumble(cmd) => Some(ReplaceableFeedbackKey::Rumble(cmd.id)),
+		FeedbackCommand::RumbleTriggers(cmd) => Some(ReplaceableFeedbackKey::RumbleTriggers(cmd.id)),
+		FeedbackCommand::SetLed(cmd) => Some(ReplaceableFeedbackKey::SetLed(cmd.id)),
+		FeedbackCommand::TriggerEffect(cmd) => Some(ReplaceableFeedbackKey::TriggerEffect(cmd.id)),
+		FeedbackCommand::EnableMotionEvent(cmd) => Some(ReplaceableFeedbackKey::EnableMotionEvent {
+			id: cmd.id,
+			motion_type: cmd.motion_type,
+		}),
+		FeedbackCommand::Extension { .. } => None,
+	}
+}
+
+struct PendingFeedback {
+	queue: VecDeque<FeedbackCommand>,
+	pending_extensions: usize,
+	closed: bool,
+}
+
+impl PendingFeedback {
+	fn new() -> Self {
+		Self {
+			queue: VecDeque::new(),
+			pending_extensions: 0,
+			closed: false,
+		}
+	}
+
+	fn push(&mut self, command: FeedbackCommand) {
+		if let Some(key) = replaceable_feedback_key(&command) {
+			if let Some(existing) = self
+				.queue
+				.iter_mut()
+				.find(|entry| replaceable_feedback_key(entry) == Some(key))
+			{
+				*existing = command;
+				return;
+			}
+			self.queue.push_back(command);
+			return;
+		}
+
+		if self.pending_extensions >= MAX_PENDING_EXTENSION_FEEDBACK
+			&& let Some(pos) = self
+				.queue
+				.iter()
+				.position(|entry| replaceable_feedback_key(entry).is_none())
+		{
+			self.queue.remove(pos);
+			self.pending_extensions = self.pending_extensions.saturating_sub(1);
+		}
+		self.queue.push_back(command);
+		self.pending_extensions += 1;
+	}
+
+	fn pop_front(&mut self) -> Option<FeedbackCommand> {
+		let command = self.queue.pop_front()?;
+		if replaceable_feedback_key(&command).is_none() {
+			self.pending_extensions = self.pending_extensions.saturating_sub(1);
+		}
+		Some(command)
+	}
+}
+
+struct FeedbackDispatcherInner {
+	tx: mpsc::Sender<FeedbackCommand>,
+	pending: Arc<StdMutex<PendingFeedback>>,
+	wake: Arc<Notify>,
+}
+
+impl Drop for FeedbackDispatcherInner {
+	fn drop(&mut self) {
+		let mut state = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		state.closed = true;
+		drop(state);
+		self.wake.notify_one();
+	}
+}
+
+/// Non-blocking feedback sender that buffers commands on transient channel saturation
+/// and flushes them asynchronously via `reserve().await` once the consumer drains.
+///
+/// Coalescing is strictly confined to replaceable per-pad state (`Rumble`, `RumbleTriggers`,
+/// `SetLed`, `TriggerEffect`, and per-axis `EnableMotionEvent`); `Extension` commands are
+/// never coalesced and use a separate bounded FIFO budget so floods cannot evict motion
+/// enable requests or rumble stops.
+#[derive(Clone)]
+pub(crate) struct FeedbackDispatcher {
+	inner: Arc<FeedbackDispatcherInner>,
+}
+
+impl FeedbackDispatcher {
+	pub(crate) fn new(tx: mpsc::Sender<FeedbackCommand>) -> Self {
+		let pending = Arc::new(StdMutex::new(PendingFeedback::new()));
+		let wake = Arc::new(Notify::new());
+		tokio::spawn(run_feedback_flush_loop(tx.clone(), pending.clone(), wake.clone()));
+		Self {
+			inner: Arc::new(FeedbackDispatcherInner { tx, pending, wake }),
+		}
+	}
+
+	pub(crate) fn send(&self, command: FeedbackCommand) {
+		let mut state = self
+			.inner
+			.pending
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		if state.queue.is_empty() {
+			match self.inner.tx.try_send(command) {
+				Ok(()) => return,
+				Err(mpsc::error::TrySendError::Closed(_)) => return,
+				Err(mpsc::error::TrySendError::Full(cmd)) => {
+					state.push(cmd);
+				},
+			}
+		} else {
+			state.push(command);
+		}
+		drop(state);
+		self.inner.wake.notify_one();
+	}
+}
+
+async fn run_feedback_flush_loop(
+	tx: mpsc::Sender<FeedbackCommand>,
+	pending: Arc<StdMutex<PendingFeedback>>,
+	wake: Arc<Notify>,
+) {
+	loop {
+		let has_pending = {
+			let state = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+			if state.queue.is_empty() {
+				if state.closed {
+					return;
+				}
+				false
+			} else {
+				true
+			}
+		};
+
+		if !has_pending {
+			let notified = wake.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+			{
+				let state = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+				if !state.queue.is_empty() {
+					continue;
+				}
+				if state.closed {
+					return;
+				}
+			}
+			notified.await;
+			continue;
+		}
+
+		let Ok(permit) = tx.reserve().await else {
+			return;
+		};
+
+		let next = {
+			let mut state = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+			state.pop_front()
+		};
+		if let Some(command) = next {
+			permit.send(command);
+		}
+	}
+}
+
+fn request_motion_events(kind: ProfileKind, id: u16, feedback: &FeedbackDispatcher) {
+	if kind.has_motion() {
+		// Ask the client for gyroscope and accelerometer events.
+		for motion_type in [MotionType::Acceleration, MotionType::Gyroscope] {
+			feedback.send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
+				id,
+				report_rate: 100,
+				motion_type: motion_type as u8,
+			}));
+		}
+	}
+}
+
 pub(crate) struct Gamepad {
 	/// The virtual pad that buttons, sticks, triggers, touchpad and motion go to.
 	pad: VirtualPad,
+	/// The client's controller index (0-15).
+	id: u16,
+	/// Non-blocking feedback dispatcher that flushes queued commands when the control channel drains.
+	feedback: FeedbackDispatcher,
 	/// The next touch contact number (7 bits).
 	next_touch_id: u8,
 	/// Where the client's touches go on the virtual pad.
@@ -510,7 +753,7 @@ pub(crate) struct Gamepad {
 
 /// Where the client's touches go on the virtual pad's touch points ([`PadState::touch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TouchLayout {
+pub(super) enum TouchLayout {
 	/// Each finger (pointer 0 and 1) has its own point on the whole touchpad.
 	Fingers,
 	/// Two touchpads on a pad with one: the left one is the touchpad's left half, the right one
@@ -522,7 +765,7 @@ enum TouchLayout {
 }
 
 impl TouchLayout {
-	fn new(profile: ProfileKind, dual_touchpad: bool) -> Self {
+	pub(super) fn new(profile: ProfileKind, dual_touchpad: bool) -> Self {
 		match profile {
 			ProfileKind::SteamController => Self::Trackpads { dual: dual_touchpad },
 			_ if dual_touchpad => Self::Halves,
@@ -546,6 +789,43 @@ impl TouchLayout {
 			},
 			Self::Trackpads { dual: false } => (finger == 0).then_some((0, touch.x)),
 		}
+	}
+
+	pub(super) fn apply_to_pad_state(
+		self,
+		touch: &GamepadTouch,
+		next_touch_id: &mut u8,
+		state: &mut virtual_pad::PadState,
+	) {
+		let pressed = match touch.event_type {
+			GamepadTouch::DOWN | GamepadTouch::MOVE => true,
+			GamepadTouch::UP | GamepadTouch::CANCEL | GamepadTouch::HOVER_LEAVE => false,
+			GamepadTouch::CANCEL_ALL => {
+				state.touch.iter_mut().for_each(|point| point.active = false);
+				return;
+			},
+			// Hover and button-only events do not touch the pad.
+			_ => return,
+		};
+		let Some((slot, x)) = self.place(touch) else {
+			return;
+		};
+		let point = &mut state.touch[slot];
+		if !pressed {
+			point.active = false;
+			return;
+		}
+		if !point.active {
+			// A new contact gets a new number.
+			*next_touch_id = (*next_touch_id + 1) & 0x7F;
+			point.id = *next_touch_id;
+		}
+		*point = TouchPoint {
+			id: point.id,
+			active: true,
+			x,
+			y: touch.y,
+		};
 	}
 }
 
@@ -579,8 +859,9 @@ impl Gamepad {
 				let sound = PadSound::new(id, config.microphone, feedback_tx.clone());
 				(Arc::new(sound), config)
 			});
+		let feedback = FeedbackDispatcher::new(feedback_tx);
 		let on_feedback = {
-			let feedback_tx = feedback_tx.clone();
+			let feedback_dispatcher = feedback.clone();
 			let sound = sound.as_ref().map(|(sound, _)| sound.clone());
 			move |feedback| {
 				let feedback = match (feedback, &sound) {
@@ -602,7 +883,7 @@ impl Gamepad {
 				if !wanted {
 					return;
 				}
-				let _ = feedback_tx.blocking_send(feedback_command(id, feedback));
+				feedback_dispatcher.send(feedback_command(id, feedback));
 			}
 		};
 		let pad = VirtualPad::new(kind, &name, &phys, mac, on_feedback)
@@ -615,22 +896,13 @@ impl Gamepad {
 			"Gamepad connected."
 		);
 
-		if kind.has_motion() {
-			// Ask the client for gyroscope and accelerometer events.
-			for motion_type in [MotionType::Acceleration, MotionType::Gyroscope] {
-				let _ = feedback_tx
-					.send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
-						id,
-						report_rate: 100,
-						motion_type: motion_type as u8,
-					}))
-					.await;
-			}
-		}
+		request_motion_events(kind, id, &feedback);
 
 		let touch_layout = TouchLayout::new(kind, info.has_capability(GamepadCapability::DualTouchpad));
 		let mut gamepad = Self {
 			pad,
+			id,
+			feedback,
 			number,
 			next_touch_id: 0,
 			touch_layout,
@@ -656,6 +928,15 @@ impl Gamepad {
 		}
 	}
 
+	/// Send a rumble command for this gamepad without blocking, surviving transient channel saturation.
+	pub fn send_rumble(&self, low_frequency: u16, high_frequency: u16) {
+		self.feedback.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: self.id,
+			low_frequency,
+			high_frequency,
+		}));
+	}
+
 	/// Apply button flags to the gamepad.
 	pub fn set_pressed(&self, button_flags: u32) {
 		self.pad.update(|state| state.buttons = button_flags);
@@ -663,56 +944,14 @@ impl Gamepad {
 
 	/// Apply a gamepad update (sticks, triggers) to the device.
 	pub fn apply_update(&self, update: &GamepadUpdate) {
-		self.pad.update(|state| {
-			state.left_stick = update.left_stick;
-			state.right_stick = update.right_stick;
-			state.left_trigger = update.left_trigger;
-			state.right_trigger = update.right_trigger;
-		});
+		self.pad.update(|state| update.apply_to_pad_state(state));
 	}
 
 	pub fn touch(&mut self, touch: &GamepadTouch) {
-		// The touch event types.
-		const DOWN: u8 = 0x01;
-		const UP: u8 = 0x02;
-		const MOVE: u8 = 0x03;
-		const CANCEL: u8 = 0x04;
-		const HOVER_LEAVE: u8 = 0x06;
-		const CANCEL_ALL: u8 = 0x07;
-
-		let pressed = match touch.event_type {
-			DOWN | MOVE => true,
-			UP | CANCEL | HOVER_LEAVE => false,
-			CANCEL_ALL => {
-				self.pad
-					.update(|state| state.touch.iter_mut().for_each(|point| point.active = false));
-				return;
-			},
-			// Hover and button-only events do not touch the pad.
-			_ => return,
-		};
-		let Some((slot, x)) = self.touch_layout.place(touch) else {
-			return;
-		};
+		let layout = self.touch_layout;
 		let next_touch_id = &mut self.next_touch_id;
-		self.pad.update(|state| {
-			let point = &mut state.touch[slot];
-			if !pressed {
-				point.active = false;
-				return;
-			}
-			if !point.active {
-				// A new contact gets a new number.
-				*next_touch_id = (*next_touch_id + 1) & 0x7F;
-				point.id = *next_touch_id;
-			}
-			*point = TouchPoint {
-				id: point.id,
-				active: true,
-				x,
-				y: touch.y,
-			};
-		});
+		self.pad
+			.update(|state| layout.apply_to_pad_state(touch, next_touch_id, state));
 	}
 
 	pub fn set_motion(&self, motion: &GamepadMotion) {
@@ -923,5 +1162,170 @@ mod tests {
 		let right = TouchLayout::new(ProfileKind::SteamController, false);
 		assert_eq!(right.place(&touch(0, 0, 0.5)), Some((0, 0.5)));
 		assert_eq!(right.place(&touch(0, 1, 0.5)), None);
+	}
+
+	#[tokio::test]
+	async fn motion_enable_and_rumble_stop_survive_transient_channel_saturation() {
+		let (feedback_tx, mut feedback_rx) = mpsc::channel(4);
+
+		// Fill the channel to capacity before the motion-capable pad connects.
+		for i in 0..4u8 {
+			feedback_tx
+				.try_send(FeedbackCommand::Extension {
+					kind: STEAM_HAPTIC_MESSAGE,
+					body: vec![i],
+				})
+				.unwrap();
+		}
+
+		// Connect a motion-capable pad (DualSense) while the channel is completely full.
+		let dispatcher = FeedbackDispatcher::new(feedback_tx);
+		let pad_id = 1u16;
+		request_motion_events(ProfileKind::DualSense, pad_id, &dispatcher);
+
+		// Queue a rumble start followed by a rumble stop while still saturated, plus a
+		// burst of extension messages to prove saturation cannot evict rumble stop or motion enable.
+		dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 45_000,
+			high_frequency: 30_000,
+		}));
+		dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 0,
+			high_frequency: 0,
+		}));
+		for i in 0..(MAX_PENDING_EXTENSION_FEEDBACK + 16) {
+			dispatcher.send(FeedbackCommand::Extension {
+				kind: STEAM_SETTINGS_MESSAGE,
+				body: vec![i as u8],
+			});
+		}
+
+		// Drain while the pad/dispatcher stays connected (no drop and no second connect).
+		let expected_total = 4 + 2 + 1 + MAX_PENDING_EXTENSION_FEEDBACK;
+		let mut enabled_motion_axes = Vec::new();
+		let mut rumble_commands = Vec::new();
+		let mut settings_extensions = Vec::new();
+		for _ in 0..expected_total {
+			let command = tokio::time::timeout(std::time::Duration::from_secs(1), feedback_rx.recv())
+				.await
+				.expect("feedback flush should not stall while pad remains connected")
+				.expect("feedback channel should remain open while dispatcher is alive");
+			match command {
+				FeedbackCommand::EnableMotionEvent(cmd) if cmd.id == pad_id => {
+					enabled_motion_axes.push((cmd.motion_type, cmd.report_rate));
+				},
+				FeedbackCommand::Rumble(cmd) if cmd.id == pad_id => {
+					rumble_commands.push((cmd.low_frequency, cmd.high_frequency));
+				},
+				FeedbackCommand::Extension {
+					kind: STEAM_SETTINGS_MESSAGE,
+					body,
+				} => {
+					settings_extensions.push(body);
+				},
+				_ => {},
+			}
+		}
+
+		assert_eq!(
+			enabled_motion_axes,
+			vec![
+				(MotionType::Acceleration as u8, 100),
+				(MotionType::Gyroscope as u8, 100),
+			],
+			"both Acceleration and Gyroscope must be enabled once the channel drains without another connect"
+		);
+		assert_eq!(
+			rumble_commands,
+			vec![(0, 0)],
+			"replaceable rumble state should coalesce to the final rumble stop and survive saturation"
+		);
+		assert_eq!(
+			settings_extensions.len(),
+			MAX_PENDING_EXTENSION_FEEDBACK,
+			"non-replaceable Extension commands must not be coalesced (only FIFO-bounded)"
+		);
+		assert_eq!(settings_extensions.first().unwrap(), &vec![16u8]);
+		assert_eq!(
+			settings_extensions.last().unwrap(),
+			&vec![(MAX_PENDING_EXTENSION_FEEDBACK + 15) as u8]
+		);
+
+		// Dropping the dispatcher cleanly closes the channel once drained.
+		drop(dispatcher);
+		assert!(
+			tokio::time::timeout(std::time::Duration::from_secs(1), feedback_rx.recv())
+				.await
+				.expect("channel closure should not stall")
+				.is_none()
+		);
+	}
+
+	#[tokio::test]
+	async fn non_replaceable_extensions_are_not_coalesced_while_replaceable_state_is() {
+		let (feedback_tx, mut feedback_rx) = mpsc::channel(1);
+		// Occupy the single channel slot.
+		feedback_tx
+			.try_send(FeedbackCommand::Extension {
+				kind: 0x1234,
+				body: vec![0xFF],
+			})
+			.unwrap();
+
+		let dispatcher = FeedbackDispatcher::new(feedback_tx);
+		// Queue two distinct Extension messages with the exact same kind.
+		dispatcher.send(FeedbackCommand::Extension {
+			kind: STEAM_SETTINGS_MESSAGE,
+			body: vec![1, 2, 3],
+		});
+		dispatcher.send(FeedbackCommand::Extension {
+			kind: STEAM_SETTINGS_MESSAGE,
+			body: vec![4, 5, 6],
+		});
+		// Queue two SetLed updates for the same pad (replaceable state).
+		dispatcher.send(FeedbackCommand::SetLed(SetLedCommand {
+			id: 0,
+			rgb: (10, 20, 30),
+		}));
+		dispatcher.send(FeedbackCommand::SetLed(SetLedCommand {
+			id: 0,
+			rgb: (40, 50, 60),
+		}));
+		// Queue a rumble stop after a non-zero rumble.
+		dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: 0,
+			low_frequency: 1000,
+			high_frequency: 2000,
+		}));
+		dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: 0,
+			low_frequency: 0,
+			high_frequency: 0,
+		}));
+		drop(dispatcher);
+
+		let mut extensions = Vec::new();
+		let mut leds = Vec::new();
+		let mut rumbles = Vec::new();
+		while let Some(command) = tokio::time::timeout(std::time::Duration::from_secs(1), feedback_rx.recv())
+			.await
+			.expect("feedback flush should not stall")
+		{
+			match command {
+				FeedbackCommand::Extension {
+					kind: STEAM_SETTINGS_MESSAGE,
+					body,
+				} => extensions.push(body),
+				FeedbackCommand::SetLed(cmd) => leds.push(cmd.rgb),
+				FeedbackCommand::Rumble(cmd) => rumbles.push((cmd.low_frequency, cmd.high_frequency)),
+				_ => {},
+			}
+		}
+
+		assert_eq!(extensions, vec![vec![1, 2, 3], vec![4, 5, 6]]);
+		assert_eq!(leds, vec![(40, 50, 60)]);
+		assert_eq!(rumbles, vec![(0, 0)]);
 	}
 }

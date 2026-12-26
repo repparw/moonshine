@@ -375,7 +375,7 @@ async fn run_browser_client(
 					controls.audio_start.trigger();
 				},
 				Some(BrowserCommand::Input(event)) => {
-					let _ = controls.input.handle_raw_input(&event, feedback_tx.clone()).await;
+					let _ = controls.input.handle_raw_input(&event, feedback_tx.clone());
 				},
 				Some(BrowserCommand::RequestKeyFrame) => controls.video.request_idr_frame(),
 				Some(BrowserCommand::InvalidateReferenceFrames { first, last }) => {

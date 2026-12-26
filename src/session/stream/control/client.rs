@@ -138,7 +138,7 @@ impl Client {
 				body,
 			} => {
 				let feedback_tx = self.feedback_tx.clone();
-				self.input.handle_pad_sound(kind, body, feedback_tx).await;
+				self.input.handle_pad_sound(kind, body, feedback_tx);
 			},
 			ControlMessage::Extension {
 				kind: INPUT_REPEAT_MESSAGE,
@@ -169,7 +169,7 @@ impl Client {
 	}
 
 	async fn raw_input(&self, event: &[u8]) {
-		let _ = self.input.handle_raw_input(event, self.feedback_tx.clone()).await;
+		let _ = self.input.handle_raw_input(event, self.feedback_tx.clone());
 	}
 
 	/// Send a message to the client, sealed with its keys. Without a connection it is dropped.
