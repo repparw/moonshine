@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
@@ -555,11 +555,17 @@ pub struct VideoStreamContext {
 	/// limited-range (16-235) luma.
 	pub full_range: bool,
 
+	/// Whether the client asked for SDR in Rec.601 rather than Rec.709.
+	pub rec601: bool,
+
 	/// Whether the client has enabled video encryption.
 	pub encrypt_video: bool,
 
 	/// The bitrate the client launched with, in kb/s: the unit of its bitrate changes.
 	pub launch_bitrate_kbps: u32,
+
+	/// The application's limit on the bitrate, in kb/s, which the client's changes stay within.
+	pub bitrate_limit_kbps: Option<u32>,
 
 	/// The audio bitrate inside the client's bitrate, when that bitrate also holds FEC and audio
 	/// (a Moonlight launch). `None` when it is the encoder's own.
@@ -585,15 +591,26 @@ pub struct VideoStreamContext {
 }
 
 impl VideoStreamContext {
-	/// How the client's bitrate maps to the encoder's, with `fec_percent` FEC at launch.
-	pub(crate) fn budget(&self, fec_percent: u8) -> rate_control::Budget {
+	/// How the client's bitrate maps to the encoder's, with `fec_percent` FEC at launch and
+	/// `host_fec_percent` in the configuration.
+	pub(crate) fn budget(&self, fec_percent: u8, host_fec_percent: u8) -> rate_control::Budget {
 		rate_control::Budget {
 			launch_kbps: self.launch_bitrate_kbps,
-			launch_encoder_bps: self.bitrate,
+			max: rate::MaxBitrate::new(self.video_format, self.launch_bitrate_kbps, self.bitrate_limit_kbps),
+			host_fec_percent,
 			audio_bps: self.audio_bitrate,
 			launch_fec_percent: fec_percent,
 		}
 	}
+}
+
+/// A restart of a client's frame numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamReset {
+	/// Tells the frames after the restart from the ones before it.
+	pub epoch: u32,
+	/// The video packet size from the restart on.
+	pub packet_size: usize,
 }
 
 /// What a client says about the reference frames, for the encode loop.
@@ -617,6 +634,8 @@ pub(crate) struct VideoStreamHandle {
 	reference_tx: broadcast::Sender<ReferenceRequest>,
 	/// Set by a resume; the packet handler fires the reset on the client's next PING.
 	resume_pending: Arc<AtomicBool>,
+	/// The video packet size, which the packet handler reads at each reset.
+	packet_size: Arc<AtomicUsize>,
 	/// Where the frames go.
 	sink: Arc<watch::Sender<VideoSink>>,
 	/// Bitrate and frame rate changes for the encode loop.
@@ -681,7 +700,12 @@ impl VideoStreamHandle {
 	/// The reset waits for the client's next PING: a reconnecting client usually arrives
 	/// from a new UDP port, and firing immediately would send the IDR to the old address.
 	pub fn request_reset(&self) {
-		self.resume_pending.store(true, Ordering::Relaxed);
+		self.resume_pending.store(true, Ordering::Release);
+	}
+
+	/// Set the video packet size, from the next reset on: frames before it keep the old one.
+	pub fn set_packet_size(&self, packet_size: usize) {
+		self.packet_size.store(packet_size, Ordering::Relaxed);
 	}
 
 	/// Ask the encode loop to change the bitrate or frame rate. `bitrate` is the rate
@@ -697,6 +721,7 @@ impl VideoStreamHandle {
 		let (reply, answer) = tokio::sync::oneshot::channel();
 		if let Some(bitrate) = &bitrate {
 			self.share_plan(&bitrate.plan);
+			self.live.set_least_pace(pacing::least(bitrate.kbps as usize * 1000));
 		}
 		let _ = self.rate_tx.send(rate::StreamChange::Rate {
 			request,
@@ -729,6 +754,11 @@ impl VideoStreamHandle {
 	fn share_plan(&self, plan: &rate_control::RatePlan) {
 		self.live.set_fec_percentage(plan.fec_percent);
 		self.audio_repeats.store(plan.audio_repeats, Ordering::Relaxed);
+	}
+
+	/// The next client starts from the pace of its launch.
+	pub fn reset_least_pace(&self) {
+		self.live.set_least_pace(0);
 	}
 
 	/// Set the pace of the packets after lost frames.
@@ -975,6 +1005,7 @@ impl VideoPort {
 		// Stream-reset broadcast channel (client reconnect/resume).
 		let (reset_tx, _reset_rx) = broadcast::channel(1);
 		let resume_pending = Arc::new(AtomicBool::new(false));
+		let packet_size = Arc::new(AtomicUsize::new(context.packet_size));
 
 		// Packet channel. Each queued batch holds its frame's in-flight slot, so the
 		// channel never holds more than the in-flight limit.
@@ -994,7 +1025,7 @@ impl VideoPort {
 		let fec_auto =
 			context.fec_choice == client_fec::FecChoice::Auto && context.video_format != VideoFormat::PyroWave;
 		let rate_config = rate_control::RateConfig {
-			budget: context.budget(fec_percent),
+			budget: context.budget(fec_percent, config.fec_percentage),
 			fec: if fec_auto {
 				rate_control::FecPolicy::Auto(fec_percent)
 			} else {
@@ -1014,6 +1045,7 @@ impl VideoPort {
 			start.waiter(),
 			reset_tx.clone(),
 			resume_pending.clone(),
+			packet_size.clone(),
 			stop.clone(),
 			sink_rx.clone(),
 			send_log.clone(),
@@ -1052,6 +1084,7 @@ impl VideoPort {
 			idr_tx,
 			reference_tx,
 			resume_pending,
+			packet_size,
 			sink: Arc::new(sink_tx),
 			rate_tx,
 			send_log,
@@ -1098,8 +1131,9 @@ fn spawn_handle_video_packets(
 	socket: Arc<UdpGsoSocket>,
 	mut address: ClientAddress,
 	mut start: StartWaiter,
-	reset_tx: broadcast::Sender<u32>,
+	reset_tx: broadcast::Sender<StreamReset>,
 	resume_pending: Arc<AtomicBool>,
+	packet_size: Arc<AtomicUsize>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	mut sink: watch::Receiver<VideoSink>,
 	send_log: Arc<congestion::SendLog>,
@@ -1155,7 +1189,10 @@ fn spawn_handle_video_packets(
 					// frame is a key frame.
 					if matches!(*sink.borrow_and_update(), VideoSink::Browser(_)) {
 						reset_epoch += 1;
-						let _ = reset_tx.send(reset_epoch);
+						let _ = reset_tx.send(StreamReset {
+							epoch: reset_epoch,
+							packet_size: packet_size.load(Ordering::Relaxed),
+						});
 					}
 				},
 				batch = stop_session_manager.wrap_cancel(packet_rx.recv()) => {
@@ -1210,7 +1247,7 @@ fn spawn_handle_video_packets(
 								// stops draining cannot block session shutdown.
 								let sent = stop_session_manager
 									.wrap_cancel(async {
-										let Some(group) = pacer.group(shard_size, live.loss_pace()) else {
+										let Some(group) = pacer.group(shard_size, live.loss_pace(), live.least_pace()) else {
 											record(shards.as_bytes());
 											return socket.send_batch(&shards, addr).await;
 										};
@@ -1259,10 +1296,13 @@ fn spawn_handle_video_packets(
 					client_address = Some(ping_address);
 
 					// Fire a resume's reset now that frames reach the client's current address.
-					if resume_pending.swap(false, Ordering::Relaxed) {
+					if resume_pending.swap(false, Ordering::Acquire) {
 						tracing::info!("Resumed client address is {ping_address}, resetting video stream.");
 						reset_epoch += 1;
-						let _ = reset_tx.send(reset_epoch);
+						let _ = reset_tx.send(StreamReset {
+							epoch: reset_epoch,
+							packet_size: packet_size.load(Ordering::Relaxed),
+						});
 					}
 				},
 			}
@@ -1294,6 +1334,7 @@ mod tests {
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
+			Arc::new(AtomicUsize::new(1392)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),
@@ -1311,8 +1352,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn stalled_sender_fills_in_flight_slots() {
-		use std::sync::atomic::AtomicUsize;
-
 		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
 		let (packet_tx, packet_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT);
 		let (reset_tx, _) = broadcast::channel(1);
@@ -1326,6 +1365,7 @@ mod tests {
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
+			Arc::new(AtomicUsize::new(1392)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
 			Arc::new(congestion::SendLog::new()),

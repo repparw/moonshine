@@ -38,8 +38,8 @@ use crate::session::stream::video::pyrowave_records;
 use crate::session::stream::video::rate::{Shape, StreamChange};
 use crate::session::stream::video::shard_batch::ShardBatch;
 use crate::session::stream::video::{
-	EncodedFrame, FrameStats, RateControlMode, ReferenceRequest, StatsSender, StreamInfo, VideoChromaSampling,
-	VideoDynamicRange, VideoFormat, VideoSink, VideoStreamConfig, VideoStreamContext,
+	EncodedFrame, FrameStats, RateControlMode, ReferenceRequest, StatsSender, StreamInfo, StreamReset,
+	VideoChromaSampling, VideoDynamicRange, VideoFormat, VideoSink, VideoStreamConfig, VideoStreamContext,
 };
 
 pub(crate) use dmabuf::KcmpProbe;
@@ -115,28 +115,44 @@ fn hdr_color(range: ColorRange, format: HdrFormat) -> StreamColor {
 	}
 }
 
+/// The SDR stream colour of a session: BT.709, or BT.601 for a client that asked for it.
+fn sdr_color(range: ColorRange, rec601: bool) -> StreamColor {
+	if rec601 {
+		StreamColor::Sdr601 { range }
+	} else {
+		StreamColor::Sdr { range }
+	}
+}
+
 /// What a session's frames hold and what its stream says, before any frame
-/// says otherwise: sRGB as BT.709, or PQ as HDR10 (or HLG).
-fn session_colors(dynamic_range: VideoDynamicRange, format: HdrFormat, full_range: bool) -> (ColorSpec, StreamColor) {
+/// says otherwise: sRGB as BT.709 (or BT.601), or PQ as HDR10 (or HLG).
+fn session_colors(
+	dynamic_range: VideoDynamicRange,
+	format: HdrFormat,
+	full_range: bool,
+	rec601: bool,
+) -> (ColorSpec, StreamColor) {
 	let range = range(full_range);
 	match dynamic_range {
-		VideoDynamicRange::Sdr => (ColorSpec::Srgb, StreamColor::Sdr { range }),
+		VideoDynamicRange::Sdr => (ColorSpec::Srgb, sdr_color(range, rec601)),
 		VideoDynamicRange::Hdr => (ColorSpec::Bt2020Pq, hdr_color(range, format)),
 	}
 }
 
 /// What an HDR session's frame holds, and what the stream becomes for it: SDR
-/// frames stay BT.709, HDR frames become BT.2020+PQ (or HLG). With `always_hdr`, SDR frames do too.
+/// frames stay BT.709 (or BT.601), HDR frames become BT.2020+PQ (or HLG). With
+/// `always_hdr`, SDR frames do too.
 fn frame_colors(
 	frame: FrameColorSpace,
 	format: HdrFormat,
 	full_range: bool,
+	rec601: bool,
 	always_hdr: bool,
 ) -> (ColorSpec, StreamColor) {
 	let range = range(full_range);
 	match frame {
 		FrameColorSpace::Srgb if always_hdr => (ColorSpec::Srgb, hdr_color(range, format)),
-		FrameColorSpace::Srgb => (ColorSpec::Srgb, StreamColor::Sdr { range }),
+		FrameColorSpace::Srgb => (ColorSpec::Srgb, sdr_color(range, rec601)),
 		FrameColorSpace::Bt2020Pq => (ColorSpec::Bt2020Pq, hdr_color(range, format)),
 		FrameColorSpace::ScrgbLinear => (ColorSpec::Bt709Linear, hdr_color(range, format)),
 	}
@@ -323,9 +339,10 @@ enum ConsumerMessage {
 	Frame(FrameContext, PendingPacket),
 	/// Reset the RTP/frame counters (client reconnect/resume), so subsequent
 	/// packets restart from frame 1. Ordered with `Frame` messages so it takes
-	/// effect before any frame submitted after the reset. Carries the reset's
-	/// epoch, which tags later packet batches so stale ones can be dropped.
-	ResetCounters(u32),
+	/// effect before any frame submitted after the reset. The reset's epoch tags
+	/// later packet batches so stale ones can be dropped, and its packet size is
+	/// theirs.
+	ResetCounters(StreamReset),
 }
 
 /// Decrements the in-flight frame counter when dropped: on an early `continue`
@@ -423,6 +440,7 @@ async fn run_packet_consumer(
 	let mut frame_number = 0u32;
 	let mut sequence_number = 0u32;
 	let mut reset_epoch = 0u32;
+	let mut packet_size = ctx.packet_size;
 	let mut latency_samples: Vec<LatencySample> = Vec::with_capacity(512);
 	let mut last_summary_time = std::time::Instant::now();
 	let frame_interval_us = 1_000_000_000 / ctx.fps_millihz.max(1) as u128;
@@ -436,10 +454,11 @@ async fn run_packet_consumer(
 	// encoding thread drops its sender, this loop ends after the last frame.
 	while let Some(msg) = ctx_rx.recv().await {
 		let (frame_context, future) = match msg {
-			ConsumerMessage::ResetCounters(epoch) => {
+			ConsumerMessage::ResetCounters(reset) => {
 				frame_number = 0;
 				sequence_number = 0;
-				reset_epoch = epoch;
+				reset_epoch = reset.epoch;
+				packet_size = reset.packet_size;
 				continue;
 			},
 			ConsumerMessage::Frame(frame_context, future) => (frame_context, future),
@@ -560,7 +579,7 @@ async fn run_packet_consumer(
 			let header = 8 + if capture_time.is_some() { 8 } else { 0 };
 			// GF(2^16) FEC rebuilds whole frames, so records are not needed with it.
 			let records = (ctx.pyrowave_records && !ctx.fec_gf16 && ctx.video_format == VideoFormat::PyroWave)
-				.then(|| pyrowave_records::lay_out(&packet.data, ctx.packet_size - NV_VIDEO_PACKET_SIZE, header))
+				.then(|| pyrowave_records::lay_out(&packet.data, packet_size - NV_VIDEO_PACKET_SIZE, header))
 				.flatten();
 			if let Some(records) = &records {
 				packet.data.clone_from(&records.data);
@@ -573,7 +592,7 @@ async fn run_packet_consumer(
 					&packet.data,
 					frame_type,
 					extra_flags,
-					ctx.packet_size,
+					packet_size,
 					ctx.minimum_fec_packets,
 					live.fec_percentage(),
 					frame_number,
@@ -586,7 +605,7 @@ async fn run_packet_consumer(
 					&packet.data,
 					frame_type,
 					extra_flags,
-					ctx.packet_size,
+					packet_size,
 					ctx.minimum_fec_packets,
 					live.fec_percentage(),
 					frame_number,
@@ -716,7 +735,7 @@ impl VideoPipeline {
 		idr_tx: broadcast::Sender<()>,
 		idr_frame_request_rx: broadcast::Receiver<()>,
 		invalidate_request_rx: broadcast::Receiver<ReferenceRequest>,
-		reset_request_rx: broadcast::Receiver<u32>,
+		reset_request_rx: broadcast::Receiver<StreamReset>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		start: StartWaiter,
@@ -797,7 +816,7 @@ impl VideoPipelineInner {
 		idr_tx: broadcast::Sender<()>,
 		idr_frame_request_rx: broadcast::Receiver<()>,
 		invalidate_request_rx: broadcast::Receiver<ReferenceRequest>,
-		reset_request_rx: broadcast::Receiver<u32>,
+		reset_request_rx: broadcast::Receiver<StreamReset>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		mut start: StartWaiter,
@@ -916,7 +935,12 @@ impl VideoPipelineInner {
 			.gpu
 			.video_context()
 			.map_err(|e| format!("Failed to create video context: {e}"))?;
-		let encoder = self.new_encoder(context.clone(), Shape::of(&self.context), self.scale_from)?;
+		let encoder = self.new_encoder(
+			context.clone(),
+			Shape::of(&self.context),
+			self.scale_from,
+			self.context.packet_size,
+		)?;
 		Ok((context, encoder))
 	}
 
@@ -931,12 +955,14 @@ impl VideoPipelineInner {
 	}
 
 	/// An encoder for a stream of `shape`, at the launch's bitrate, for frames of
-	/// `source_size` when it scales.
+	/// `source_size` when it scales, that go out in packets of `packet_size`. It is made for the
+	/// highest bitrate the client may set, as its bitrate can never go over that one.
 	fn new_encoder(
 		&self,
 		context: VideoContext,
 		shape: Shape,
 		source_size: Option<(u32, u32)>,
+		packet_size: usize,
 	) -> Result<StreamEncoder, String> {
 		let ctx = &self.context;
 
@@ -945,7 +971,7 @@ impl VideoPipelineInner {
 			VideoFormat::H264 => Codec::H264,
 			VideoFormat::Hevc => Codec::H265,
 			VideoFormat::Av1 => Codec::AV1,
-			VideoFormat::PyroWave => return self.create_pyrowave(context, shape, source_size),
+			VideoFormat::PyroWave => return self.create_pyrowave(context, shape, source_size, packet_size),
 		};
 
 		// Convert pixel format.
@@ -963,7 +989,11 @@ impl VideoPipelineInner {
 		// The stream's colour, and the RGB frames the compositor hands over. The
 		// frames' real format and colour space are only known per frame; the
 		// encoding loop reconfigures the encoder to them as they arrive.
-		let (source, color) = session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range);
+		let (source, color) = session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range, ctx.rec601);
+
+		// The FEC share of the launch plays no part in the peak.
+		let fec = self.config.fec_percentage;
+		let peak = ctx.budget(fec, fec).peak_encoder_bps().max(ctx.bitrate) as u32;
 
 		// Create encode configuration.
 		let config = match codec {
@@ -978,12 +1008,10 @@ impl VideoPipelineInner {
 		.with_color(color)
 		// The 1-frame VBV below caps every frame either way.
 		.with_rate_control(match self.config.rate_control {
-			RateControlMode::Cbr => RateControl::Cbr {
-				bitrate: ctx.bitrate as u32,
-			},
+			RateControlMode::Cbr => RateControl::Cbr { bitrate: peak },
 			RateControlMode::Vbr => RateControl::Vbr {
-				target: ctx.bitrate as u32,
-				max: ctx.bitrate as u32,
+				target: peak,
+				max: peak,
 			},
 		})
 		.with_frame_rate(shape.fps_millihz, 1000)
@@ -1028,7 +1056,11 @@ impl VideoPipelineInner {
 			)
 		})?;
 
-		Ok(StreamEncoder::Video(encoder))
+		let mut encoder = StreamEncoder::Video(encoder);
+		encoder
+			.set_bitrate(ctx.bitrate as u32)
+			.map_err(|e| format!("Failed to set the encoder's bitrate: {e}"))?;
+		Ok(encoder)
 	}
 
 	/// PyroWave's encoder, for the browser. It is made for the first frame, and again whenever a
@@ -1038,6 +1070,7 @@ impl VideoPipelineInner {
 		context: VideoContext,
 		shape: Shape,
 		source_size: Option<(u32, u32)>,
+		packet_size: usize,
 	) -> Result<StreamEncoder, String> {
 		let ctx = &self.context;
 		if !context.supports_pyrowave() {
@@ -1047,7 +1080,7 @@ impl VideoPipelineInner {
 			VideoChromaSampling::Yuv420 => PyroWaveChroma::Yuv420,
 			VideoChromaSampling::Yuv444 => PyroWaveChroma::Yuv444,
 		};
-		let (source, color) = session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range);
+		let (source, color) = session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range, ctx.rec601);
 		let mut stream = PyroWaveStream::new(
 			context.clone(),
 			shape.width,
@@ -1059,25 +1092,44 @@ impl VideoPipelineInner {
 			Source::Rgb(self.rgb_source(RgbFormat::BGRx, source, source_size)),
 			color,
 		);
-		// A native client takes at most as many packets per frame as its FEC blocks hold.
-		let capture_time = if ctx.capture_timing { 8 } else { 0 };
-		if ctx.fec_gf16 {
-			let capacity = gf16::frame_capacity(ctx.packet_size - NV_VIDEO_PACKET_SIZE);
-			stream.limit_frame_bytes(capacity.saturating_sub(8 + capture_time));
-		} else if ctx.pyrowave_records {
-			stream.limit_frame_bytes(
-				packetizer::frame_capacity(ctx.packet_size, self.live.fec_percentage()).saturating_sub(capture_time),
-			);
+		if let Some(limit) = pyrowave_frame_limit(ctx, packet_size, self.live.fec_percentage()) {
+			stream.limit_frame_bytes(limit);
 		}
 		Ok(StreamEncoder::PyroWave(stream))
+	}
+
+	/// Keep the encoder's frames within what packets of `packet_size` carry, from its next frame on.
+	/// Only PyroWave's come near that.
+	fn limit_frames(&self, encoder: &mut StreamEncoder, packet_size: usize) {
+		if let StreamEncoder::PyroWave(stream) = encoder
+			&& let Some(limit) = pyrowave_frame_limit(&self.context, packet_size, self.live.fec_percentage())
+		{
+			stream.limit_frame_bytes(limit);
+		}
+	}
+}
+
+/// The most bytes a PyroWave frame may have in packets of `packet_size`: a native client takes at
+/// most as many packets per frame as its FEC blocks hold.
+fn pyrowave_frame_limit(ctx: &VideoStreamContext, packet_size: usize, fec_percentage: u8) -> Option<usize> {
+	let capture_time = if ctx.capture_timing { 8 } else { 0 };
+	if ctx.fec_gf16 {
+		let capacity = gf16::frame_capacity(packet_size - NV_VIDEO_PACKET_SIZE);
+		Some(capacity.saturating_sub(8 + capture_time))
+	} else if ctx.pyrowave_records {
+		Some(packetizer::frame_capacity(packet_size, fec_percentage).saturating_sub(capture_time))
+	} else {
+		None
 	}
 }
 
 #[cfg(test)]
 mod tests {
-	use super::drm_fourcc_to_input;
+	use super::*;
+	use crate::extensions::HdrFormat;
+	use crate::session::SessionKeyData;
 	use ash::vk;
-	use pixelforge::RgbFormat;
+	use pixelforge::ColorRange;
 
 	const ABGR16161616F: u32 = 0x48344241; // "AB4H"
 	const XBGR16161616F: u32 = 0x48344258; // "XB4H"
@@ -1093,5 +1145,148 @@ mod tests {
 			assert_eq!(fmt, RgbFormat::RGBA16F);
 			assert_eq!(vk, vk::Format::R16G16B16A16_SFLOAT);
 		}
+	}
+
+	#[test]
+	fn rec601_is_only_for_sdr_frames() {
+		let range = ColorRange::Limited;
+		let session = |dynamic_range, rec601| session_colors(dynamic_range, HdrFormat::Pq, false, rec601).1;
+		assert_eq!(session(VideoDynamicRange::Sdr, true), StreamColor::Sdr601 { range });
+		assert_eq!(session(VideoDynamicRange::Sdr, false), StreamColor::Sdr { range });
+		assert_eq!(session(VideoDynamicRange::Hdr, true), StreamColor::Hdr10 { range });
+
+		let frame = |content, always_hdr| frame_colors(content, HdrFormat::Pq, false, true, always_hdr).1;
+		assert_eq!(frame(FrameColorSpace::Srgb, false), StreamColor::Sdr601 { range });
+		assert_eq!(frame(FrameColorSpace::Srgb, true), StreamColor::Hdr10 { range });
+		assert_eq!(frame(FrameColorSpace::Bt2020Pq, false), StreamColor::Hdr10 { range });
+		assert_eq!(frame(FrameColorSpace::ScrgbLinear, false), StreamColor::Hdr10 { range });
+	}
+
+	#[test]
+	fn pyrowave_frames_fit_the_packets_of_their_size() {
+		for (pyrowave_records, fec_gf16) in [(true, false), (true, true)] {
+			let ctx = VideoStreamContext {
+				pyrowave_records,
+				fec_gf16,
+				packet_size: 1360,
+				..Default::default()
+			};
+			let limit = |packet_size| pyrowave_frame_limit(&ctx, packet_size, 20).unwrap();
+			assert!(limit(992) < limit(1360));
+			let mut packetizer = Packetizer::new(false, watch::channel(SessionKeyData::new(vec![0; 16], 1)).1);
+			let mut packetize = |bytes: usize, size: usize| {
+				let data = vec![0u8; bytes];
+				let mut sequence = 0;
+				if fec_gf16 {
+					packetizer.packetize_gf16(&data, FrameType::Key, 0, size, 2, 20, 1, &mut sequence, 0, 0)
+				} else {
+					packetizer.packetize(&data, FrameType::Key, 0, size, 2, 20, 1, &mut sequence, 0, 0, None)
+				}
+			};
+			assert!(packetize(limit(1360), 1360).is_ok());
+			assert!(packetize(limit(992), 992).is_ok());
+			// A frame at the limit of the larger size does not go into the smaller packets. With the
+			// usual FEC it can, at the cost of its FEC.
+			if fec_gf16 {
+				assert!(packetize(limit(1360), 992).is_err());
+			}
+		}
+		assert_eq!(pyrowave_frame_limit(&VideoStreamContext::default(), 1360, 20), None);
+	}
+
+	/// The frame number, epoch, size of each packet and first sequence number of the next batch.
+	async fn next_batch(packets: &mut mpsc::Receiver<PacketBatch>) -> (u32, u32, usize, u16) {
+		let (epoch, payload, _) = packets.recv().await.unwrap().into_parts();
+		let BatchPayload::Shards(shards) = payload else {
+			panic!("a Moonlight client gets packets");
+		};
+		let packet = &shards.as_bytes()[..shards.shard_size()];
+		// RTP header (12) and its padding (4), then the stream packet index and the frame number.
+		let frame = u32::from_le_bytes(packet[20..24].try_into().unwrap());
+		let sequence = u16::from_be_bytes(packet[2..4].try_into().unwrap());
+		(epoch, frame, shards.shard_size(), sequence)
+	}
+
+	#[tokio::test]
+	async fn a_reset_changes_the_packet_size_with_the_frame_numbers() {
+		let ctx = VideoStreamContext {
+			packet_size: 992,
+			fps_millihz: 60_000,
+			minimum_fec_packets: 2,
+			..Default::default()
+		};
+		let in_flight = Arc::new(AtomicUsize::new(0));
+		let (messages, message_rx) = mpsc::channel(16);
+		let (packet_tx, mut packets) = mpsc::channel(16);
+		let keys = watch::channel(SessionKeyData::new(vec![0; 16], 1)).1;
+		let (_sink, sink_rx) = watch::channel(VideoSink::GameStream);
+		let (_light, light_rx) = watch::channel(None);
+		tokio::spawn(run_packet_consumer(
+			message_rx,
+			packet_tx,
+			StatsSender::new(1),
+			in_flight.clone(),
+			broadcast::channel(1).0,
+			Packetizer::new(false, keys),
+			ctx,
+			Arc::new(LiveVideo::new(20)),
+			VideoStreamConfig::default(),
+			sink_rx,
+			light_rx,
+			"owner",
+		));
+		let frame = || {
+			let now = std::time::Instant::now();
+			in_flight.fetch_add(1, Ordering::Relaxed);
+			let context = FrameContext {
+				created_at: now,
+				sequence: None,
+				channel_wait: Default::default(),
+				import: Default::default(),
+				convert: Default::default(),
+				submit: Default::default(),
+				submitted_at: now,
+				inject_hdr: false,
+				hdr_metadata: None,
+				content: None,
+			};
+			let packet = encoder::EncodedPacket {
+				data: vec![7; 5000],
+				key_frame: true,
+				recovery_frame: false,
+				long_term: false,
+				gpu_time: None,
+				wall_latency: Default::default(),
+			};
+			ConsumerMessage::Frame(context, PendingPacket::Ready(Box::new(packet)))
+		};
+		let reset = |epoch, packet_size| ConsumerMessage::ResetCounters(StreamReset { epoch, packet_size });
+		// Queued at once, so the frames before a reset are still waiting when it comes.
+		for message in [
+			frame(),
+			frame(),
+			reset(1, 1360),
+			frame(),
+			frame(),
+			reset(2, 992),
+			frame(),
+		] {
+			messages.try_send(message).ok().unwrap();
+		}
+		let mut batches = Vec::new();
+		for _ in 0..5 {
+			batches.push(next_batch(&mut packets).await);
+		}
+		let sizes: Vec<_> = (batches.iter())
+			.map(|(epoch, frame, size, _)| (*epoch, *frame, *size))
+			.collect();
+		// The RTP header goes on top of the packet size.
+		assert_eq!(
+			sizes,
+			[(0, 1, 1008), (0, 2, 1008), (1, 1, 1376), (1, 2, 1376), (2, 1, 1008)]
+		);
+		let first_sequence = batches[0].3;
+		assert_eq!(batches[2].3, first_sequence);
+		assert_eq!(batches[4].3, first_sequence);
 	}
 }

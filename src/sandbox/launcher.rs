@@ -25,14 +25,14 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 
 use super::device_helper::{HOSTDEV, READY, SOCKET_FD};
-use super::devices::DeviceTask;
+use super::devices::{DeviceTask, HeldStart};
 use super::host_commands::HostCommands;
 use super::hostdev::Entry;
 use super::init::{GO_FD, InitSpec, READY_FD};
@@ -89,7 +89,10 @@ pub(crate) struct LaunchSpec<'a> {
 	pub host_gamepads: bool,
 	/// Whether Steam gets Moonshine's `steamos-session-select`, first in `PATH`.
 	pub steam_integration: bool,
+	/// An exit in this time after the start is a failed launch.
 	pub launch_timeout: Duration,
+	/// The number of the client's pads, which the application's start waits for.
+	pub gamepads: usize,
 	/// The profile's home folder, mounted over `$HOME`.
 	pub profile_home: Option<PathBuf>,
 }
@@ -101,6 +104,8 @@ pub(crate) struct SandboxedApplication {
 	/// How long to wait for the sandbox to stop before SIGKILL.
 	stop_wait: Duration,
 	stopping: Arc<AtomicBool>,
+	/// When the application started, once it did.
+	started: Arc<OnceLock<Instant>>,
 	devices: Option<DeviceTask>,
 	helper: Option<std::process::Child>,
 	uinput_proxy: Option<UinputProxy>,
@@ -182,7 +187,7 @@ impl SandboxedApplication {
 		let init_arg =
 			serde_json::to_string(&init_spec).map_err(|e| tracing::error!("Failed to encode the init's spec: {e}"))?;
 
-		let devices = sandbox_devices(spec.sandbox, spec.host_gamepads);
+		let mut devices = sandbox_devices(spec.sandbox, spec.host_gamepads);
 		// The nodes directly in /dev, so the device task can remove them when they go away.
 		let bound_nodes: Vec<String> = devices
 			.iter()
@@ -200,13 +205,26 @@ impl SandboxedApplication {
 				.await
 				.map_err(|e| e.to_string())
 				.and_then(|result| result)
-				.map_err(|e| {
-					tracing::warn!(
-						"Applications in the sandbox cannot create input devices (such as Steam Input's controllers): the uinput proxy failed: {e}."
-					)
-				})
+				.map_err(|e| tracing::warn!("The uinput proxy failed: {e}."))
 				.ok()
 		};
+		// Without CUSE, the sandbox gets the real /dev/uinput, and the device task adds the virtual
+		// controllers that appear from now on. With CUSE, a proxy that fails can be repaired, so the
+		// sandbox stays isolated.
+		let mut others_virtual = None;
+		if uinput_proxy.is_none() {
+			if !Path::new("/dev/cuse").exists() && super::devices::is_ready(HOST_UINPUT) {
+				tracing::warn!(
+					"Applications in the sandbox get the real /dev/uinput: other sessions and the desktop can also get the input devices that they create (such as Steam Input's controllers)."
+				);
+				others_virtual = Some(super::hostdev::virtual_gamepads());
+				devices.push(Entry::Bind(HOST_UINPUT.into()));
+			} else {
+				tracing::warn!(
+					"Applications in the sandbox cannot create input devices (such as Steam Input's controllers). This needs access to /dev/cuse, or to /dev/uinput when there is no /dev/cuse."
+				);
+			}
+		}
 		let plan = MountPlan {
 			devices,
 			uinput: uinput_proxy.as_ref().map(|proxy| proxy.node().to_path_buf()),
@@ -329,31 +347,47 @@ impl SandboxedApplication {
 			},
 		};
 
-		// 5. Release the init.
-		write_all(&go_write, b"1")?;
-		drop(go_write);
-
-		// 6. The device task.
+		// 5. The device task. It releases the init when the client's pads are in the sandbox.
+		let started = Arc::new(OnceLock::new());
 		let devices = DeviceTask::start(
 			super::device_tag(spec.device_name),
 			helper_socket,
 			spec.host_gamepads,
+			others_virtual,
 			bound_nodes,
-		)
-		.ok();
+			HeldStart::new(go_write, spec.gamepads, started.clone()),
+		);
 
 		// Exit monitor.
 		let stopping = Arc::new(AtomicBool::new(false));
-		let (early_tx, mut early_rx) = tokio::sync::oneshot::channel();
 		{
-			let stopping = stopping.clone();
+			let (stopping, started) = (stopping.clone(), started.clone());
+			let launch_timeout = spec.launch_timeout;
+			// bwrap's and the init's own errors go to the application's stderr too.
+			let hint = match spec.stderr.as_deref() {
+				None | Some("null") => "Set `stderr = \"journal\"` for the application to see its output.",
+				Some(_) => "See the application's stderr output for the reason.",
+			};
 			tokio::spawn(async move {
-				let status = child.wait().await;
-				let _ = early_tx.send(status.as_ref().map(|status| *status).map_err(|e| e.to_string()));
-				if !stopping.load(Ordering::SeqCst) {
-					tracing::info!(?status, "Application exited; stopping session.");
-					let _ = stop.trigger_shutdown(SessionShutdownReason::ApplicationStopped);
+				let status = match child.wait().await {
+					Ok(status) => describe_exit(status),
+					Err(e) => format!("an unknown status ({e})"),
+				};
+				if stopping.load(Ordering::SeqCst) {
+					return;
 				}
+				let ran = started.get().map(Instant::elapsed).unwrap_or_default();
+				let reason = if ran < launch_timeout {
+					tracing::warn!(
+						"The application exited within {} s of its start, with {status}. {hint}",
+						launch_timeout.as_secs_f32()
+					);
+					SessionShutdownReason::ApplicationFailed
+				} else {
+					tracing::info!("Application exited with {status}; stopping session.");
+					SessionShutdownReason::ApplicationStopped
+				};
+				let _ = stop.trigger_shutdown(reason);
 			});
 		}
 
@@ -367,6 +401,7 @@ impl SandboxedApplication {
 			init,
 			stop_wait: spec.sandbox.stop_timeout() + STOP_MARGIN,
 			stopping,
+			started,
 			devices,
 			helper: Some(helper),
 			uinput_proxy,
@@ -375,25 +410,7 @@ impl SandboxedApplication {
 			_post_commands: post_commands,
 		};
 
-		// Like the systemd launcher: an application that exits right away failed to launch.
-		if let Ok(status) = tokio::time::timeout(spec.launch_timeout, &mut early_rx).await {
-			let status = match status {
-				Ok(Ok(status)) => describe_exit(status),
-				Ok(Err(e)) => format!("an unknown status ({e})"),
-				Err(_) => "an unknown status".to_string(),
-			};
-			// bwrap's and the init's own errors go to the application's stderr too.
-			let hint = match spec.stderr.as_deref() {
-				None | Some("null") => " Set `stderr = \"journal\"` for the application to see its output.",
-				Some(_) => " See the application's stderr output for the reason.",
-			};
-			tracing::warn!(
-				"The application exited within {} s of its launch, with {status}.{hint}",
-				spec.launch_timeout.as_secs_f32()
-			);
-			return Err(());
-		}
-		tracing::info!("Application launched in a sandbox.");
+		tracing::info!("The sandbox is ready.");
 		Ok(application)
 	}
 }
@@ -408,6 +425,10 @@ impl SandboxedApplication {
 impl Drop for SandboxedApplication {
 	fn drop(&mut self) {
 		self.stopping.store(true, Ordering::SeqCst);
+		// An application that still waits for its pads does not start any more.
+		if self.started.get().is_none() {
+			self.devices.take();
+		}
 		// Paused processes would not stop on SIGTERM.
 		if let Err(e) = self.suspender.resume() {
 			tracing::debug!("Failed to let the sandbox's processes go on before it stops: {e}");
@@ -445,9 +466,9 @@ fn block_in_place_if_possible<T>(f: impl FnOnce() -> T) -> T {
 
 /// Wait until the process of a pidfd exits. Returns whether it did within `timeout`.
 fn wait_for_exit(pidfd: &OwnedFd, timeout: Duration) -> bool {
-	let deadline = std::time::Instant::now() + timeout;
+	let deadline = Instant::now() + timeout;
 	loop {
-		let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+		let remaining = deadline.saturating_duration_since(Instant::now());
 		let mut fds = [libc::pollfd {
 			fd: pidfd.as_raw_fd(),
 			events: libc::POLLIN,
@@ -747,6 +768,9 @@ fn steam_path(envs: &[String]) -> String {
 	let path = env_value(envs, "PATH").unwrap_or("/usr/local/bin:/usr/bin:/bin");
 	format!("{STEAM_HELPERS}:{path}")
 }
+
+/// The real uinput device.
+const HOST_UINPUT: &str = "/dev/uinput";
 
 /// The host's devices for the sandbox, and the configured extra devices that exist.
 fn sandbox_devices(config: &SandboxConfig, host_gamepads: bool) -> Vec<Entry> {
@@ -1187,6 +1211,7 @@ mod tests {
 			host_gamepads: false,
 			steam_integration: false,
 			launch_timeout: Duration::from_secs(1),
+			gamepads: 0,
 			profile_home: None,
 		}
 	}
