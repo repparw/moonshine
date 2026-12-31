@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
@@ -563,11 +563,17 @@ pub struct VideoStreamContext {
 	/// limited-range (16-235) luma.
 	pub full_range: bool,
 
+	/// Whether the client asked for SDR in Rec.601 rather than Rec.709.
+	pub rec601: bool,
+
 	/// Whether the client has enabled video encryption.
 	pub encrypt_video: bool,
 
 	/// The bitrate the client launched with, in kb/s: the unit of its bitrate changes.
 	pub launch_bitrate_kbps: u32,
+
+	/// The application's limit on the bitrate, in kb/s, which the client's changes stay within.
+	pub bitrate_limit_kbps: Option<u32>,
 
 	/// The audio bitrate inside the client's bitrate, when that bitrate also holds FEC and audio
 	/// (a Moonlight launch). `None` when it is the encoder's own.
@@ -593,15 +599,26 @@ pub struct VideoStreamContext {
 }
 
 impl VideoStreamContext {
-	/// How the client's bitrate maps to the encoder's, with `fec_percent` FEC at launch.
-	pub(crate) fn budget(&self, fec_percent: u8) -> rate_control::Budget {
+	/// How the client's bitrate maps to the encoder's, with `fec_percent` FEC at launch and
+	/// `host_fec_percent` in the configuration.
+	pub(crate) fn budget(&self, fec_percent: u8, host_fec_percent: u8) -> rate_control::Budget {
 		rate_control::Budget {
 			launch_kbps: self.launch_bitrate_kbps,
-			launch_encoder_bps: self.bitrate,
+			max: rate::MaxBitrate::new(self.video_format, self.launch_bitrate_kbps, self.bitrate_limit_kbps),
+			host_fec_percent,
 			audio_bps: self.audio_bitrate,
 			launch_fec_percent: fec_percent,
 		}
 	}
+}
+
+/// A restart of a client's frame numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamReset {
+	/// Tells the frames after the restart from the ones before it.
+	pub epoch: u32,
+	/// The video packet size from the restart on.
+	pub packet_size: usize,
 }
 
 /// What a client says about the reference frames, for the encode loop.
@@ -625,6 +642,8 @@ pub(crate) struct VideoStreamHandle {
 	reference_tx: broadcast::Sender<ReferenceRequest>,
 	/// Set by a resume; the packet handler fires the reset on the client's next PING.
 	resume_pending: Arc<AtomicBool>,
+	/// The video packet size, which the packet handler reads at each reset.
+	packet_size: Arc<AtomicUsize>,
 	/// Where the frames go.
 	sink: Arc<watch::Sender<VideoSink>>,
 	/// Bitrate and frame rate changes for the encode loop.
@@ -689,7 +708,12 @@ impl VideoStreamHandle {
 	/// The reset waits for the client's next PING: a reconnecting client usually arrives
 	/// from a new UDP port, and firing immediately would send the IDR to the old address.
 	pub fn request_reset(&self) {
-		self.resume_pending.store(true, Ordering::Relaxed);
+		self.resume_pending.store(true, Ordering::Release);
+	}
+
+	/// Set the video packet size, from the next reset on: frames before it keep the old one.
+	pub fn set_packet_size(&self, packet_size: usize) {
+		self.packet_size.store(packet_size, Ordering::Relaxed);
 	}
 
 	/// Ask the encode loop to change the bitrate or frame rate. `bitrate` is the rate
@@ -705,6 +729,7 @@ impl VideoStreamHandle {
 		let (reply, answer) = tokio::sync::oneshot::channel();
 		if let Some(bitrate) = &bitrate {
 			self.share_plan(&bitrate.plan);
+			self.live.set_least_pace(pacing::least(bitrate.kbps as usize * 1000));
 		}
 		let _ = self.rate_tx.send(rate::StreamChange::Rate {
 			request,
@@ -737,6 +762,11 @@ impl VideoStreamHandle {
 	fn share_plan(&self, plan: &rate_control::RatePlan) {
 		self.live.set_fec_percentage(plan.fec_percent);
 		self.audio_repeats.store(plan.audio_repeats, Ordering::Relaxed);
+	}
+
+	/// The next client starts from the pace of its launch.
+	pub fn reset_least_pace(&self) {
+		self.live.set_least_pace(0);
 	}
 
 	/// Set the pace of the packets after lost frames.
@@ -983,6 +1013,7 @@ impl VideoPort {
 		// Stream-reset broadcast channel (client reconnect/resume).
 		let (reset_tx, _reset_rx) = broadcast::channel(1);
 		let resume_pending = Arc::new(AtomicBool::new(false));
+		let packet_size = Arc::new(AtomicUsize::new(context.packet_size));
 
 		let (client_tx, client_rx) = watch::channel(ClientEndpoint::default());
 		let (sink_tx, sink_rx) = watch::channel(VideoSink::GameStream);
@@ -1000,7 +1031,7 @@ impl VideoPort {
 		let fec_auto =
 			context.fec_choice == client_fec::FecChoice::Auto && context.video_format != VideoFormat::PyroWave;
 		let rate_config = rate_control::RateConfig {
-			budget: context.budget(fec_percent),
+			budget: context.budget(fec_percent, config.fec_percentage),
 			fec: if fec_auto {
 				rate_control::FecPolicy::Auto(fec_percent)
 			} else {
@@ -1022,6 +1053,7 @@ impl VideoPort {
 			start.waiter(),
 			reset_tx.clone(),
 			resume_pending.clone(),
+			packet_size.clone(),
 			stop.clone(),
 			sink_rx.clone(),
 			keep_awake_rx,
@@ -1060,6 +1092,7 @@ impl VideoPort {
 			idr_tx,
 			reference_tx,
 			resume_pending,
+			packet_size,
 			sink: Arc::new(sink_tx),
 			rate_tx,
 			send_log,
@@ -1106,8 +1139,9 @@ fn spawn_handle_video_packets(
 	client_tx: watch::Sender<ClientEndpoint>,
 	mut address: ClientAddress,
 	mut start: StartWaiter,
-	reset_tx: broadcast::Sender<u32>,
+	reset_tx: broadcast::Sender<StreamReset>,
 	resume_pending: Arc<AtomicBool>,
+	packet_size: Arc<AtomicUsize>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	mut sink: watch::Receiver<VideoSink>,
 	mut keep_awake: watch::Receiver<Option<std::time::Duration>>,
@@ -1169,7 +1203,10 @@ fn spawn_handle_video_packets(
 					if matches!(*sink.borrow_and_update(), VideoSink::Browser(_)) {
 						reset_epoch += 1;
 						client_tx.send_modify(|ep| ep.reset_epoch = reset_epoch);
-						let _ = reset_tx.send(reset_epoch);
+						let _ = reset_tx.send(StreamReset {
+							epoch: reset_epoch,
+							packet_size: packet_size.load(Ordering::Relaxed),
+						});
 					}
 				},
 
@@ -1181,14 +1218,17 @@ fn spawn_handle_video_packets(
 					client_address = Some(ping_address);
 
 					// Fire a resume's reset now that frames reach the client's current address.
-					if resume_pending.swap(false, Ordering::Relaxed) {
+					if resume_pending.swap(false, Ordering::Acquire) {
 						tracing::info!("Resumed client address is {ping_address}, resetting video stream.");
 						reset_epoch += 1;
 						client_tx.send_replace(ClientEndpoint {
 							addr: Some(ping_address),
 							reset_epoch,
 						});
-						let _ = reset_tx.send(reset_epoch);
+						let _ = reset_tx.send(StreamReset {
+							epoch: reset_epoch,
+							packet_size: packet_size.load(Ordering::Relaxed),
+						});
 					} else {
 						client_tx.send_if_modified(|ep| {
 							if ep.addr != Some(ping_address) {
@@ -1229,6 +1269,7 @@ mod tests {
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
+			Arc::new(AtomicUsize::new(1392)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
 			watch::channel(None).1,
@@ -1252,6 +1293,7 @@ mod tests {
 		let (client_tx, mut client_rx) = watch::channel(ClientEndpoint::default());
 		let (reset_tx, mut reset_rx) = broadcast::channel(1);
 		let resume_pending = Arc::new(AtomicBool::new(false));
+		let packet_size = Arc::new(AtomicUsize::new(1392));
 		let start = StartSignal::new();
 		let stop = ShutdownManager::new();
 		spawn_handle_video_packets(
@@ -1261,6 +1303,7 @@ mod tests {
 			start.waiter(),
 			reset_tx,
 			resume_pending.clone(),
+			packet_size.clone(),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
 			watch::channel(None).1,
@@ -1283,7 +1326,8 @@ mod tests {
 			}
 		);
 
-		resume_pending.store(true, Ordering::Relaxed);
+		packet_size.store(992, Ordering::Relaxed);
+		resume_pending.store(true, Ordering::Release);
 		assert!(matches!(routes.route(b"PING", client_addr), Routed::Client));
 
 		tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.changed())
@@ -1297,7 +1341,13 @@ mod tests {
 				reset_epoch: 1,
 			}
 		);
-		assert_eq!(reset_rx.try_recv().unwrap(), 1);
+		assert_eq!(
+			reset_rx.try_recv().unwrap(),
+			StreamReset {
+				epoch: 1,
+				packet_size: 992
+			}
+		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
 	}
@@ -1317,6 +1367,7 @@ mod tests {
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
+			Arc::new(AtomicUsize::new(1392)),
 			stop.clone(),
 			sink_rx,
 			watch::channel(None).1,
@@ -1332,7 +1383,13 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		assert_eq!(client_rx.borrow().reset_epoch, 1);
-		assert_eq!(reset_rx.try_recv().unwrap(), 1);
+		assert_eq!(
+			reset_rx.try_recv().unwrap(),
+			StreamReset {
+				epoch: 1,
+				packet_size: 1392
+			}
+		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
 	}
@@ -1361,6 +1418,7 @@ mod tests {
 			start.waiter(),
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
+			Arc::new(AtomicUsize::new(1392)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
 			watch::channel(Some(std::time::Duration::from_millis(5))).1,
@@ -1393,6 +1451,7 @@ mod tests {
 			false,
 			&mut pacer,
 			None,
+			0,
 			&last_send_tx,
 		);
 

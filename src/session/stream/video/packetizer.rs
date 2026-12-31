@@ -98,6 +98,30 @@ fn write_rtp_header(buf: &mut [u8], sequence_number: u16, timestamp: u32) {
 	buf[8..12].copy_from_slice(&0u32.to_be_bytes()); // ssrc
 }
 
+/// FEC overwrites the entire shard. Restore the wire headers on both packetization paths
+/// so even a parity packet arriving first carries the frame's RTP timestamp.
+fn write_parity_headers(
+	shards: &mut ShardBuf<'_>,
+	parity: std::ops::Range<usize>,
+	sequence_number: &mut u32,
+	rtp_timestamp: u32,
+	frame_number: u32,
+	multi_fec_blocks: u8,
+	fec_percentage: usize,
+) {
+	let data_count = parity.start;
+	for index in parity {
+		let shard = shards.shard_mut(index);
+		write_rtp_header(shard, *sequence_number as u16, rtp_timestamp);
+		let nv = &mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE];
+		nv[4..8].copy_from_slice(&frame_number.to_le_bytes());
+		nv[11] = multi_fec_blocks;
+		let fec_info = (index << 12 | data_count << 22 | fec_percentage << 4) as u32;
+		nv[12..16].copy_from_slice(&fec_info.to_le_bytes());
+		*sequence_number += 1;
+	}
+}
+
 /// Write an NvVideoPacket directly into a byte slice.
 #[allow(clippy::too_many_arguments)]
 fn write_nv_video_packet(
@@ -463,27 +487,15 @@ impl Packetizer {
 
 				let t_fec_headers = Instant::now();
 
-				// Write headers for parity shards. FEC overwrites the entire shard
-				// content, so we patch the fields Moonlight needs afterward.
-				for block_shard_index in 0..nr_parity_shards {
-					let shard = shard_buf.shard_mut(nr_data_shards + block_shard_index);
-
-					// RTP header.
-					shard[0] = 0x90;
-					shard[1] = 0; // packet_type
-					shard[2..4].copy_from_slice(&(*sequence_number as u16).to_be_bytes());
-
-					// NvVideoPacket fields that Moonlight needs.
-					let nv = &mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE];
-					nv[4..8].copy_from_slice(&frame_number.to_le_bytes()); // frame_index
-					nv[11] = ((block_index as u8) << 4) | last_block_index; // multi_fec_blocks
-					let fec_info = ((nr_data_shards + block_shard_index) << 12
-						| nr_data_shards << 22
-						| fec_percentage << 4) as u32;
-					nv[12..16].copy_from_slice(&fec_info.to_le_bytes()); // fec_info
-
-					*sequence_number += 1;
-				}
+				write_parity_headers(
+					&mut shard_buf,
+					nr_data_shards..total_shards,
+					sequence_number,
+					rtp_timestamp,
+					frame_number,
+					((block_index as u8) << 4) | last_block_index,
+					fec_percentage,
+				);
 
 				total_fec_headers_us += t_fec_headers.elapsed().as_micros();
 			}
@@ -700,27 +712,15 @@ impl Packetizer {
 					.with_fec_slices(&mut self.fec_slices, |slices| encoder.encode(slices))
 					.map_err(|e| tracing::warn!("Failed to encode packet as FEC shards: {e}"))?;
 
-				// Write headers for parity shards. FEC overwrites the entire shard
-				// content, so we patch the fields Moonlight needs afterward.
-				for block_shard_index in 0..nr_parity_shards {
-					let shard = self.shard_buf.shard_mut(nr_data_shards + block_shard_index);
-
-					// RTP header.
-					shard[0] = 0x90;
-					shard[1] = 0; // packet_type
-					shard[2..4].copy_from_slice(&(*sequence_number as u16).to_be_bytes());
-
-					// NvVideoPacket fields that Moonlight needs.
-					let nv = &mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE];
-					nv[4..8].copy_from_slice(&frame_number.to_le_bytes()); // frame_index
-					nv[11] = ((block_index as u8) << 4) | last_block_index; // multi_fec_blocks
-					let fec_info = ((nr_data_shards + block_shard_index) << 12
-						| nr_data_shards << 22
-						| fec_percentage << 4) as u32;
-					nv[12..16].copy_from_slice(&fec_info.to_le_bytes()); // fec_info
-
-					*sequence_number += 1;
-				}
+				write_parity_headers(
+					&mut self.shard_buf.as_buf_mut(),
+					nr_data_shards..total_shards,
+					sequence_number,
+					rtp_timestamp,
+					frame_number,
+					((block_index as u8) << 4) | last_block_index,
+					fec_percentage,
+				);
 
 				if let Some(cipher) = &self.cipher {
 					encrypt_shard_range(
@@ -1017,6 +1017,42 @@ mod tests {
 		assert_eq!(restored.last(), Some(&0));
 	}
 
+	#[tokio::test]
+	async fn every_packet_carries_the_frame_timestamp() {
+		// Above 2^24 ticks, or about three minutes, every byte of the timestamp is in use.
+		let timestamp = 0x036f_6415;
+		let gf8 = packetizer()
+			.packetize(&frame(600), FrameType::Key, 0, 80, 2, 20, 1, &mut 0, timestamp, 0, None)
+			.unwrap();
+		let gf16 = packetizer()
+			.packetize_gf16(&frame(600), FrameType::Key, 0, 88, 2, 20, 1, &mut 0, timestamp, 0)
+			.unwrap();
+		let mut streamed = CollectingSink::new();
+		packetizer()
+			.packetize_streaming(
+				&frame(600),
+				FrameType::Key,
+				0,
+				80,
+				2,
+				20,
+				1,
+				&mut 0,
+				timestamp,
+				0,
+				None,
+				&mut streamed,
+			)
+			.await
+			.unwrap();
+		assert_eq!(streamed.bytes, gf8.as_bytes());
+		for batch in [gf8, gf16] {
+			for (index, packet) in batch.as_bytes().chunks_exact(batch.shard_size()).enumerate() {
+				assert_eq!(packet[4..8], timestamp.to_be_bytes(), "packet {index}");
+			}
+		}
+	}
+
 	#[test]
 	fn oversized_frame_does_not_consume_sequence_numbers() {
 		let mut sequence = 77;
@@ -1260,6 +1296,7 @@ mod tests {
 
 			let pkt_seq = u16::from_be_bytes(plaintext[2..4].try_into().unwrap());
 			assert_eq!(pkt_seq, expected_seq);
+			assert_eq!(plaintext[4..8], 90000u32.to_be_bytes());
 			expected_seq = expected_seq.wrapping_add(1);
 
 			let fec_info = u32::from_le_bytes(plaintext[28..32].try_into().unwrap()) as usize;

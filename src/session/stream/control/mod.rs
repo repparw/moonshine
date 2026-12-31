@@ -2,12 +2,13 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokio_enet::{Event, Host, HostConfig, PacketMode};
+use tokio_enet::{Event, Host, HostConfig, PacketMode, Timeouts};
 
 use crate::session::stream::client_ids::Connect;
 use client::Client;
@@ -633,11 +634,9 @@ async fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) {
 
 /// End a guest's streams, and tell its device the stream ended without an error.
 fn end_guest(host: &mut Host, peer_id: tokio_enet::PeerId, mut guest: ConnectedGuest, reason: SessionShutdownReason) {
-	guest.client.send_termination(host);
+	guest.client.send_termination(host, None);
 	guest.link.end(reason);
-	if let Some(peer) = host.peer_mut(peer_id) {
-		peer.disconnect_later(0);
-	}
+	host.disconnect_later(peer_id, 0);
 }
 
 /// Send a cursor message to the owner's device.
@@ -668,6 +667,34 @@ fn owner_connected(
 	owner.video.set_away(false);
 }
 
+/// How long a client may be silent before its connection ends: long enough for a device that changes
+/// its network, such as from Wi-Fi to mobile data.
+const PEER_TIMEOUTS: Timeouts = Timeouts {
+	limit: 32,
+	minimum: Duration::from_secs(30),
+	maximum: Duration::from_secs(30),
+};
+
+/// Wait until a message waits for a client.
+async fn feedback(owner: &mut Client, guests: &mut ConnectedGuests) {
+	std::future::poll_fn(|cx| {
+		let guests = guests.values_mut().map(|guest| &mut guest.client);
+		// Ask each one, so that each one can wake this up.
+		let waiting = guests
+			.chain([owner as &mut Client])
+			.filter_map(|client| match client.poll_feedback(cx) {
+				Poll::Ready(()) => Some(()),
+				Poll::Pending => None,
+			});
+		if waiting.count() > 0 {
+			Poll::Ready(())
+		} else {
+			Poll::Pending
+		}
+	})
+	.await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_control_loop(
 	stream_timeout: u64,
@@ -695,9 +722,6 @@ async fn run_control_loop(
 	let owner_away = Duration::from_secs(owner_away);
 	// When a guest was connected last.
 	let mut guest_seen: Option<Instant> = None;
-
-	// When a pad's sound was sent last.
-	let mut pad_sound_at: Option<Instant> = None;
 
 	let mut owner = Client::owner(
 		context.keys_rx.clone(),
@@ -763,7 +787,7 @@ async fn run_control_loop(
 			// The cursor and the frame timing go back to the session, for the browser.
 			features.left();
 			owner.stream.reset();
-			owner.send_termination(&mut host);
+			owner.send_termination(&mut host, None);
 			owner.peer = None;
 		}
 
@@ -775,9 +799,7 @@ async fn run_control_loop(
 
 		// Send what waits for each client, with its keys.
 		for client in guests.values_mut().map(|guest| &mut guest.client).chain([&mut owner]) {
-			if client.send_feedback(&mut host) {
-				pad_sound_at = Some(Instant::now());
-			}
+			client.send_feedback(&mut host);
 			client.confirm_input(&mut host, Instant::now());
 			client.send_hdr(&mut host, || features.hdr_fallback());
 		}
@@ -791,15 +813,25 @@ async fn run_control_loop(
 		let wait = confirm_at.map_or(Duration::MAX, |at| {
 			at.saturating_duration_since(std::time::Instant::now())
 		});
-		// A pad's sound comes every 5 ms, and must not wait here.
-		let sound = pad_sound_at.is_some_and(|at| at.elapsed() < Duration::from_millis(200));
-		let idle = Duration::from_millis(if sound { 2 } else { 10 });
-		match host
-			.service(wait.min(idle))
-			.await
-			.map_err(|e| tracing::error!("Failure in enet host: {e}"))
-		{
-			Ok(Some(Event::Connect { peer_id, data })) => {
+		let event = tokio::select! {
+			event = host.recv() => event,
+			// The next round sends it.
+			() = feedback(&mut owner, &mut guests) => continue,
+			// So does it with what else changed, which can wait this long.
+			() = tokio::time::sleep(wait.min(Duration::from_millis(10))) => continue,
+		};
+		let event = match event {
+			Ok(event) => event,
+			Err(e) => {
+				tracing::error!("Failure in enet host: {e}");
+				break;
+			},
+		};
+		match event {
+			Event::Connect { peer_id, data } => {
+				if let Some(peer) = host.peer_mut(peer_id) {
+					peer.set_timeouts(PEER_TIMEOUTS);
+				}
 				let ids = context.keys_rx.borrow().ids;
 				tracing::debug!(
 					"Control connect with data {data} (this client's: {}).",
@@ -845,7 +877,7 @@ async fn run_control_loop(
 					},
 				}
 			},
-			Ok(Some(Event::Disconnect { peer_id, .. })) => {
+			Event::Disconnect { peer_id, .. } => {
 				unproven.remove(&peer_id);
 				if let Some(guest) = guests.remove(&peer_id) {
 					tracing::info!("Guest {} disconnected.", guest.link.name);
@@ -858,7 +890,7 @@ async fn run_control_loop(
 					owner.stream.reset();
 				}
 			},
-			Ok(Some(Event::Intercepted { data, .. })) if repeat_input::is_direct_input(&data) => {
+			Event::Intercepted { data, .. } if repeat_input::is_direct_input(&data) => {
 				let now = Instant::now();
 				if !owner.direct_input(&data, now).await {
 					for guest in guests.values_mut() {
@@ -868,7 +900,7 @@ async fn run_control_loop(
 					}
 				}
 			},
-			Ok(Some(Event::Intercepted { address, data })) => {
+			Event::Intercepted { address, data } => {
 				let current = owner
 					.peer
 					.and_then(|peer_id| Some((peer_id, host.peer(peer_id)?.address())));
@@ -885,7 +917,9 @@ async fn run_control_loop(
 					},
 					Some(roaming::Action::Move(answer)) => {
 						if let Some((peer_id, old)) = current {
-							host.set_peer_address(peer_id, address);
+							if let Some(peer) = host.peer_mut(peer_id) {
+								peer.set_address(address);
+							}
 							tracing::info!("client roamed {old} -> {address}");
 							let _ = host.send_to(&answer, address).await;
 							// Media follows the client's next pings; its first frame there is a
@@ -896,9 +930,7 @@ async fn run_control_loop(
 					None => {},
 				}
 			},
-			Ok(Some(Event::Receive {
-				peer_id, ref packet, ..
-			})) => {
+			Event::Receive { peer_id, packet, .. } => {
 				if let Some(guest) = guests.get_mut(&peer_id) {
 					guest_message(guest, packet.data()).await;
 					continue;
@@ -936,8 +968,7 @@ async fn run_control_loop(
 					},
 				};
 			},
-			Ok(None) => (),
-			Err(_) => break,
+			_ => {},
 		}
 	}
 
@@ -945,13 +976,13 @@ async fn run_control_loop(
 	owner.stream.reset();
 	tracing::debug!("Control stream stopped.");
 
-	// Notify the client of graceful termination before closing the connection.
-	owner.send_termination(&mut host);
+	// Tell the client why the stream ended before closing the connection.
+	owner.send_termination(&mut host, stop_session_manager.shutdown_reason());
 	for (peer_id, guest) in guests.drain() {
 		end_guest(&mut host, peer_id, guest, SessionShutdownReason::ManagerShutdown);
 	}
 	guest_links.end_all(SessionShutdownReason::ManagerShutdown);
-	let _ = host.flush().await;
+	host.flush().await;
 
 	// Explicitly drop the ENet host before the delay shutdown token
 	// to ensure the socket is released before wait_shutdown_complete

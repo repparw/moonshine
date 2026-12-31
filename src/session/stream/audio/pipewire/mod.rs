@@ -1,5 +1,5 @@
 //! The session's own PipeWire: the applications' audio server. The host needs PipeWire and
-//! WirePlumber 0.5 or later (the health check checks them).
+//! WirePlumber 0.4 or later (the health check checks them).
 //!
 //! Each session runs a `pipewire` and a `wireplumber` of its own (see [`daemon`]). Native PipeWire,
 //! PulseAudio, ALSA (through the PipeWire ALSA plugin) and JACK applications all reach it, with no
@@ -150,7 +150,7 @@ mod tests {
 
 	/// The whole path on a real PipeWire: the clients' samples reach the clock, also after the
 	/// graph was idle, an application that records is seen, and a 7.1 sink replaces a stereo one.
-	/// About 25 s: run it with `--ignored`. Needs pipewire and WirePlumber 0.5.
+	/// About 25 s: run it with `--ignored`. Needs pipewire and WirePlumber.
 	#[test]
 	#[ignore]
 	fn the_session_pipewire_carries_the_sound() {
@@ -276,5 +276,127 @@ mod tests {
 		assert_eq!(*wanted.borrow(), None);
 
 		stop.trigger_shutdown(SessionShutdownReason::UserStopped).ok();
+	}
+
+	/// Haptics that a game plays on a pad's card leave in blocks of 1 ms, one each 1 ms, and the
+	/// session's sound keeps its own cycle. About 10 s: run it with `--ignored`. Needs pipewire,
+	/// WirePlumber and `pacat`.
+	#[test]
+	#[ignore]
+	fn a_pads_haptics_leave_each_millisecond() {
+		use std::io::Write;
+		use std::sync::Arc;
+
+		use crate::session::stream::control::FeedbackCommand;
+		use crate::session::stream::control::input::pad_sound::{HAPTICS_BLOCK, PadSound};
+
+		if let Err(e) = daemon::check_wireplumber() {
+			eprintln!("skipped: {e}");
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let stop = ShutdownManager::<SessionShutdownReason>::new();
+		let audio = PipeWireAudio::start(dir.path(), AudioChannels::Stereo, true, stop.clone()).unwrap();
+		let (socket, pulse) = (audio.socket(), audio.pulse_socket());
+		let (frame_tx, frame_rx) = crossbeam_channel::bounded(256);
+		let (_recycle_tx, recycle_rx) = crossbeam_channel::bounded(3);
+		(audio.run(
+			AudioChannels::Stereo,
+			5,
+			frame_tx,
+			recycle_rx,
+			AudioTee::default(),
+			None,
+		))
+		.unwrap();
+
+		let (feedback, mut messages) = tokio::sync::mpsc::channel(64);
+		let sound = Arc::new(PadSound::new(0, true, feedback));
+		sound.set_haptics(true);
+		let _card = pad_card::PadCard::new(&socket, 0, None, sound).unwrap();
+		std::thread::sleep(Duration::from_millis(1000));
+
+		// As a game does: the card's four channels, through the PulseAudio server.
+		let mut game = Command::new("pacat")
+			.args(["--playback", "--raw", "--format=s16le", "--rate=48000", "--channels=4"])
+			.args([
+				"--channel-map=front-left,front-right,rear-left,rear-right",
+				"--latency-msec=10",
+			])
+			.arg(
+				"--device=alsa_output.usb-Sony_Interactive_Entertainment_DualSense_Wireless_Controller-00.analog-surround-40",
+			)
+			.env("PULSE_SERVER", format!("unix:{}", pulse.display()))
+			.stdin(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut input = game.stdin.take().unwrap();
+		// It connects first: what waits for that would stay behind for good.
+		std::thread::sleep(Duration::from_millis(500));
+		while frame_rx.try_recv().is_ok() {}
+		// 4 s in real time: a faint sound, and a 1 ms knock each 100 ms.
+		let writer = std::thread::spawn(move || {
+			let start = Instant::now();
+			let mut knocks = Vec::new();
+			for ms in 0..4000u32 {
+				let knock = ms % 100 == 50;
+				let level: i16 = if knock { 20000 } else { 1 };
+				let frame = [0, 0, level, level].map(i16::to_le_bytes);
+				if knock {
+					knocks.push(Instant::now());
+				}
+				input.write_all(&frame.as_flattened().repeat(48)).unwrap();
+				input.flush().unwrap();
+				std::thread::sleep(
+					(start + Duration::from_millis(u64::from(ms) + 1)).saturating_duration_since(Instant::now()),
+				);
+			}
+			knocks
+		});
+		let (mut arrivals, mut heard, mut session_frames) = (Vec::new(), Vec::new(), 0);
+		while !writer.is_finished() {
+			session_frames += frame_rx.try_iter().count();
+			while let Ok(message) = messages.try_recv() {
+				let FeedbackCommand::Extension { kind: 0x5601, body } = message else {
+					continue;
+				};
+				assert_eq!(body.len(), 12 + HAPTICS_BLOCK * 4);
+				let now = Instant::now();
+				arrivals.push(now);
+				let loud = |sample: &[u8; 2]| i16::from_le_bytes(*sample) > 10000;
+				if body[12..].as_chunks::<2>().0.iter().any(loud)
+					&& heard
+						.last()
+						.is_none_or(|last: &Instant| now - *last > Duration::from_millis(50))
+				{
+					heard.push(now);
+				}
+			}
+			std::thread::sleep(Duration::from_micros(100));
+		}
+		let knocks = writer.join().unwrap();
+		let _ = game.wait();
+
+		// The start of the stream aside.
+		let percentile = |values: &mut Vec<Duration>, percent: usize| {
+			values.sort();
+			values[(values.len() - 1) * percent / 100]
+		};
+		let mut gaps: Vec<Duration> = arrivals[arrivals.len() / 4..].windows(2).map(|w| w[1] - w[0]).collect();
+		let (median, p95) = (percentile(&mut gaps, 50), percentile(&mut gaps, 95));
+		let mut delays: Vec<Duration> = (heard.iter().skip(10))
+			.filter_map(|at| Some(*at - *knocks.iter().rfind(|knock| *knock <= at)?))
+			.collect();
+		eprintln!(
+			"{} blocks, gaps: median {median:?}, 95% {p95:?}; {} knocks, from pacat: median {:?}, 95% {:?}; {session_frames} session frames",
+			arrivals.len(),
+			heard.len(),
+			percentile(&mut delays, 50),
+			percentile(&mut delays, 95),
+		);
+		assert!(arrivals.len() > 3500, "{} blocks in 4 s", arrivals.len());
+		assert!(median < Duration::from_micros(1500), "a block each {median:?}");
+		assert!(p95 < Duration::from_millis(3), "5% of the gaps are over {p95:?}");
+		assert!((700..=900).contains(&session_frames), "{session_frames} session frames");
 	}
 }
