@@ -3,8 +3,8 @@
 //! Enabled by setting `socket` in the configuration's `[stats]` table. Every connection receives:
 //!
 //! ```text
-//! {"type":"stream_started","stats_version":1,"width":1920,"height":1080,"fps":60,"bitrate":20000000,"codec":"hevc","dynamic_range":"sdr","chroma":"yuv420"}
-//! {"type":"frame","frame_number":42,"captured_at":1793750400500000,"content":"srgb","channel_wait":41,"import":28,"convert":190,"submit":35,"consumer_queue":12,"encode_wait":1630,"gpu_encode":1120,"bitstream_ready":1450,"packetize":22,"send":48,"total":2010,"encoded_bytes":41666,"is_key_frame":false}
+//! {"type":"stream_started","stats_version":2,"width":1920,"height":1080,"fps":60,"bitrate":20000000,"codec":"hevc","dynamic_range":"sdr","chroma":"yuv420"}
+//! {"type":"frame","frame_number":42,"captured_at":1793750400500000,"content":"srgb","channel_wait":41,"fence_wait":9,"dmabuf_import":19,"convert":190,"submit":35,"release_wait":140,"consumer_queue":12,"encode_wait":1630,"gpu_encode":1120,"bitstream_ready":1450,"packetize":22,"send":48,"total":2010,"encoded_bytes":41666,"is_key_frame":false,"capture_rejects":0}
 //! {"type":"stream_stopped"}
 //! {"type":"lagged","missed":12}
 //! ```
@@ -53,6 +53,7 @@ impl StatsConfig {
 /// One line on the socket.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 enum Line {
 	StreamStarted {
 		stats_version: u8,
@@ -254,9 +255,11 @@ mod tests {
 			captured_at: std::time::UNIX_EPOCH + Duration::from_millis(1_793_750_400_500),
 			content: Some(crate::session::stream::video::FrameColorSpace::Srgb),
 			channel_wait: Duration::from_micros(41),
-			import: Duration::from_micros(28),
+			fence_wait: Duration::from_micros(9),
+			dmabuf_import: Duration::from_micros(19),
 			convert: Duration::from_micros(190),
 			submit: Duration::from_micros(35),
+			release_wait: Duration::from_micros(140),
 			consumer_queue: Duration::from_micros(12),
 			encode_wait: Duration::from_micros(1630),
 			gpu_encode: Some(Duration::from_micros(1120)),
@@ -266,6 +269,7 @@ mod tests {
 			total: Duration::from_micros(2010),
 			encoded_bytes: 41666,
 			is_key_frame: false,
+			capture_rejects: 0,
 		}
 	}
 
@@ -279,17 +283,17 @@ mod tests {
 		let cases = [
 			(
 				Line::started(info()),
-				r#"{"type":"stream_started","stats_version":1,"width":1920,"height":1080,"fps":60,"bitrate":20000000,"codec":"hevc","dynamic_range":"sdr","chroma":"yuv420"}"#,
+				r#"{"type":"stream_started","stats_version":2,"width":1920,"height":1080,"fps":60,"bitrate":20000000,"codec":"hevc","dynamic_range":"sdr","chroma":"yuv420"}"#,
 			),
 			(
 				Line::Frame(stats()),
-				r#"{"type":"frame","frame_number":42,"captured_at":1793750400500000,"content":"srgb","channel_wait":41,"import":28,"convert":190,"submit":35,"consumer_queue":12,"encode_wait":1630,"gpu_encode":1120,"bitstream_ready":1450,"packetize":22,"send":48,"total":2010,"encoded_bytes":41666,"is_key_frame":false}"#,
+				r#"{"type":"frame","frame_number":42,"captured_at":1793750400500000,"content":"srgb","channel_wait":41,"fence_wait":9,"dmabuf_import":19,"convert":190,"submit":35,"release_wait":140,"consumer_queue":12,"encode_wait":1630,"gpu_encode":1120,"bitstream_ready":1450,"packetize":22,"send":48,"total":2010,"encoded_bytes":41666,"is_key_frame":false,"capture_rejects":0}"#,
 			),
 			// Without GPU video queue timestamps those two durations are left out, as is the content
 			// of a keyframe re-encoded without a new capture.
 			(
 				Line::Frame(without_gpu),
-				r#"{"type":"frame","frame_number":42,"captured_at":1793750400500000,"channel_wait":41,"import":28,"convert":190,"submit":35,"consumer_queue":12,"encode_wait":1630,"packetize":22,"send":48,"total":2010,"encoded_bytes":41666,"is_key_frame":false}"#,
+				r#"{"type":"frame","frame_number":42,"captured_at":1793750400500000,"channel_wait":41,"fence_wait":9,"dmabuf_import":19,"convert":190,"submit":35,"release_wait":140,"consumer_queue":12,"encode_wait":1630,"packetize":22,"send":48,"total":2010,"encoded_bytes":41666,"is_key_frame":false,"capture_rejects":0}"#,
 			),
 			(Line::StreamStopped, r#"{"type":"stream_stopped"}"#),
 			(Line::Lagged { missed: 12 }, r#"{"type":"lagged","missed":12}"#),

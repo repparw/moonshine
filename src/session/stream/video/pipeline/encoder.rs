@@ -156,6 +156,9 @@ pub(super) enum PendingPacket {
 	Video(EncodeFuture),
 	/// PyroWave's, encoded already.
 	Ready(Box<EncodedPacket>),
+	/// A simulated readback failure for unit tests.
+	#[cfg(test)]
+	Failed(PixelForgeError),
 }
 
 impl PendingPacket {
@@ -174,6 +177,8 @@ impl PendingPacket {
 				})
 			},
 			Self::Ready(packet) => Ok(*packet),
+			#[cfg(test)]
+			Self::Failed(err) => Err(err),
 		}
 	}
 }
