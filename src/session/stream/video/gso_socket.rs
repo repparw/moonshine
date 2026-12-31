@@ -123,14 +123,24 @@ impl UdpGsoSocket {
 	///
 	/// GSO availability is re-checked on every call: quinn-udp disables it at
 	/// runtime if the kernel or NIC rejects a segmented send.
+	#[allow(dead_code)]
 	pub async fn send_batch(&self, batch: &ShardBatch, addr: std::net::SocketAddr) -> u32 {
-		self.send_part(batch.as_bytes(), batch.shard_size(), addr).await
+		self.send_slice(batch.as_bytes(), batch.shard_size(), addr).await
 	}
 
-	/// Send the shards in `bytes`, a part of a batch, as [`Self::send_batch`] does.
-	pub async fn send_part(&self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32 {
+	/// Send a contiguous slice of equal-sized shards to `addr`.
+	///
+	/// Returns the number of chunks that fell back to per-shard sends because
+	/// the kernel rejected the GSO send (0 on success).
+	///
+	/// GSO availability is re-checked on every call: quinn-udp disables it at
+	/// runtime if the kernel or NIC rejects a segmented send.
+	pub async fn send_slice(&self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32 {
+		if shard_size == 0 || bytes.is_empty() {
+			return 0;
+		}
 		if self.udp_state.max_gso_segments() > 1 {
-			self.send_gso(bytes, shard_size, addr).await
+			self.send_slice_gso(bytes, shard_size, addr).await
 		} else {
 			self.send_shards(bytes, shard_size, addr).await;
 			0
@@ -142,14 +152,11 @@ impl UdpGsoSocket {
 		crate::network_link::refuse_fragments(&self.socket);
 	}
 
-	/// Send a batch as GSO chunks sized to the kernel's segment and datagram
+	/// Send a shard slice as GSO chunks sized to the kernel's segment and datagram
 	/// caps; a frame's batch routinely exceeds both. Uses `try_send` because
 	/// `send` masks every error except `WouldBlock` as success, silently
 	/// discarding the batch.
-	async fn send_gso(&self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32 {
-		if shard_size == 0 {
-			return 0;
-		}
+	async fn send_slice_gso(&self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32 {
 		let segments_per_send = gso_segments_per_send(self.udp_state.max_gso_segments(), shard_size);
 
 		let mut failed_chunks = 0u32;
@@ -235,5 +242,74 @@ mod tests {
 				assert!(chunk.len() / shard_size <= 64, "chunk must respect segment cap");
 			}
 		}
+	}
+
+	#[tokio::test]
+	async fn send_slice_delivers_all_shards_over_loopback() {
+		let sender = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let dest = receiver.local_addr().unwrap();
+
+		let shard_size = 256;
+		let shard_count = 6;
+		let mut payload = vec![0u8; shard_size * shard_count];
+		for (i, chunk) in payload.chunks_exact_mut(shard_size).enumerate() {
+			chunk.fill(i as u8 + 1);
+		}
+
+		let fallbacks = sender.send_slice(&payload, shard_size, dest).await;
+		assert_eq!(fallbacks, 0);
+
+		let mut recv_buf = vec![0u8; shard_size + 16];
+		for i in 0..shard_count {
+			let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv_from(&mut recv_buf))
+				.await
+				.unwrap()
+				.unwrap();
+			assert_eq!(n, shard_size);
+			assert!(recv_buf[..n].iter().all(|&b| b == i as u8 + 1));
+		}
+	}
+
+	#[tokio::test]
+	async fn send_slice_handles_small_send_buffer_backpressure() {
+		let sender = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		sender.set_send_buffer(4096);
+		let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let _ = socket2::SockRef::from(&receiver).set_recv_buffer_size(2 * 1024 * 1024);
+		let dest = receiver.local_addr().unwrap();
+
+		let shard_size = 1408;
+		let shard_count = 128;
+		let mut payload = vec![0u8; shard_size * shard_count];
+		for (i, chunk) in payload.chunks_exact_mut(shard_size).enumerate() {
+			chunk[..4].copy_from_slice(&(i as u32).to_le_bytes());
+			chunk[4..].fill((i as u8).wrapping_mul(7));
+		}
+
+		let recv_task = tokio::spawn(async move {
+			let mut recv_buf = vec![0u8; shard_size + 16];
+			let mut received = 0usize;
+			for expected in 0..shard_count {
+				let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv_from(&mut recv_buf))
+					.await
+					.expect("timed out waiting for shard under send-buffer backpressure")
+					.unwrap();
+				assert_eq!(n, shard_size);
+				let idx = u32::from_le_bytes(recv_buf[..4].try_into().unwrap()) as usize;
+				assert_eq!(idx, expected);
+				received += 1;
+			}
+			received
+		});
+
+		let fallbacks = tokio::time::timeout(
+			std::time::Duration::from_secs(2),
+			sender.send_slice(&payload, shard_size, dest),
+		)
+		.await
+		.expect("send_slice stalled or spun under send-buffer backpressure");
+		assert_eq!(fallbacks, 0);
+		assert_eq!(recv_task.await.unwrap(), shard_count);
 	}
 }
