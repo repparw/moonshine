@@ -1,17 +1,19 @@
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize};
 use strum_macros::FromRepr;
 use tokio::sync::{Notify, mpsc};
 
 use super::pad_sound::{self, PadSound, PadSoundConfig, PadSoundMessage};
-use super::virtual_pad::{self, Feedback, ProfileKind, TouchPoint, VirtualPad};
+use super::virtual_pad::usb::UsbPad;
+use super::virtual_pad::{self, Feedback, PadState, ProfileKind, TouchPoint, VirtualPad};
 use crate::session::stream::audio::pipewire::pad_card::PadCard;
 use crate::session::stream::control::{
 	FeedbackCommand,
 	feedback::{EnableMotionEventCommand, RumbleCommand, RumbleTriggersCommand, SetLedCommand, TriggerEffectCommand},
 };
+use crate::usb::vhci::{self, Vhci};
 
 /// Configuration for the hold-to-Home gamepad button remap.
 ///
@@ -69,6 +71,17 @@ pub enum MotionProfile {
 	SteamController,
 }
 
+/// How the virtual DualSense is connected.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DualSenseConnection {
+	/// A wired DualSense, on the kernel's USB/IP driver (`vhci-hcd`).
+	#[default]
+	Usb,
+	/// A Bluetooth DualSense, on uhid.
+	Bluetooth,
+}
+
 /// Configuration for gamepad input handling.
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -85,6 +98,14 @@ pub struct GamepadConfig {
 	/// a Steam pad, but not Steam's virtual Xbox pad, which Moonlight gets in the Deck's Game Mode).
 	pub motion_profile: MotionProfile,
 
+	/// How a virtual DualSense is connected: `"usb"` (the default), a wired pad with its USB sound
+	/// card, or `"bluetooth"`. Some games and Protons do not know the Bluetooth one.
+	///
+	/// `"usb"` needs the kernel module `vhci-hcd`, and write access to its files, as USB
+	/// forwarding does (`[usb]`), and a client that plays the DualSense's haptics: some games send
+	/// only those to a wired pad, and no rumble. Without them, the pad is a Bluetooth one.
+	pub dualsense: DualSenseConnection,
+
 	/// The virtual pad the client picked for every one of its pads (`rlGamepad`), in place of
 	/// the one each pad's kind gets.
 	#[serde(skip)]
@@ -100,6 +121,24 @@ impl GamepadConfig {
 	pub(super) fn profile_for(&self, info: &GamepadInfo) -> super::virtual_pad::ProfileKind {
 		self.profile_override
 			.unwrap_or_else(|| info.profile(self.motion_profile))
+	}
+
+	/// Whether `info` would get a wired DualSense, but its client does not play the haptics. A game
+	/// may play only the haptics on a wired one, and no rumble: the user would feel nothing.
+	fn lacks_haptics(&self, info: &GamepadInfo) -> bool {
+		self.profile_for(info) == ProfileKind::DualSense
+			&& self.dualsense == DualSenseConnection::Usb
+			&& !info.has_haptics()
+	}
+
+	/// How a virtual DualSense for `info` is connected: a client that does not play the haptics
+	/// never gets a wired one.
+	pub(super) fn connection_for(&self, info: &GamepadInfo) -> DualSenseConnection {
+		if info.has_haptics() {
+			self.dualsense
+		} else {
+			DualSenseConnection::Bluetooth
+		}
 	}
 }
 
@@ -256,6 +295,11 @@ impl GamepadInfo {
 
 	fn has_capability(&self, capability: GamepadCapability) -> bool {
 		(self.capabilities & capability as u16) != 0
+	}
+
+	/// Whether the client plays the DualSense's haptics.
+	fn has_haptics(&self) -> bool {
+		self.capabilities & pad_sound::HAPTICS_CAPABILITY != 0
 	}
 
 	/// The virtual pad for this pad.
@@ -561,10 +605,18 @@ fn replaceable_feedback_key(command: &FeedbackCommand) -> Option<ReplaceableFeed
 	}
 }
 
+struct PendingFeedbackEntry {
+	slot: u16,
+	generation: u64,
+	command: FeedbackCommand,
+}
+
 struct PendingFeedback {
-	queue: VecDeque<FeedbackCommand>,
+	queue: VecDeque<PendingFeedbackEntry>,
 	pending_extensions: usize,
-	closed: bool,
+	active_handles: usize,
+	slot_generations: HashMap<u16, u64>,
+	exited: bool,
 }
 
 impl PendingFeedback {
@@ -572,21 +624,48 @@ impl PendingFeedback {
 		Self {
 			queue: VecDeque::new(),
 			pending_extensions: 0,
-			closed: false,
+			active_handles: 0,
+			slot_generations: HashMap::new(),
+			exited: false,
 		}
 	}
 
-	fn push(&mut self, command: FeedbackCommand) {
+	fn register_slot(&mut self, slot: u16) -> u64 {
+		let generation = self.slot_generations.entry(slot).or_insert(0);
+		*generation += 1;
+		let current_gen = *generation;
+		self.queue.retain(|entry| {
+			let keep = entry.slot != slot || entry.generation == current_gen;
+			if !keep && replaceable_feedback_key(&entry.command).is_none() {
+				self.pending_extensions = self.pending_extensions.saturating_sub(1);
+			}
+			keep
+		});
+		self.active_handles += 1;
+		current_gen
+	}
+
+	fn is_current(&self, slot: u16, generation: u64) -> bool {
+		self.slot_generations.get(&slot).copied() == Some(generation)
+	}
+
+	fn push(&mut self, slot: u16, generation: u64, command: FeedbackCommand) {
 		if let Some(key) = replaceable_feedback_key(&command) {
 			if let Some(existing) = self
 				.queue
 				.iter_mut()
-				.find(|entry| replaceable_feedback_key(entry) == Some(key))
+				.find(|entry| replaceable_feedback_key(&entry.command) == Some(key))
 			{
-				*existing = command;
+				existing.slot = slot;
+				existing.generation = generation;
+				existing.command = command;
 				return;
 			}
-			self.queue.push_back(command);
+			self.queue.push_back(PendingFeedbackEntry {
+				slot,
+				generation,
+				command,
+			});
 			return;
 		}
 
@@ -594,37 +673,41 @@ impl PendingFeedback {
 			&& let Some(pos) = self
 				.queue
 				.iter()
-				.position(|entry| replaceable_feedback_key(entry).is_none())
+				.position(|entry| replaceable_feedback_key(&entry.command).is_none())
 		{
 			self.queue.remove(pos);
 			self.pending_extensions = self.pending_extensions.saturating_sub(1);
 		}
-		self.queue.push_back(command);
+		self.queue.push_back(PendingFeedbackEntry {
+			slot,
+			generation,
+			command,
+		});
 		self.pending_extensions += 1;
 	}
 
 	fn pop_front(&mut self) -> Option<FeedbackCommand> {
-		let command = self.queue.pop_front()?;
-		if replaceable_feedback_key(&command).is_none() {
-			self.pending_extensions = self.pending_extensions.saturating_sub(1);
+		while let Some(entry) = self.queue.pop_front() {
+			if replaceable_feedback_key(&entry.command).is_none() {
+				self.pending_extensions = self.pending_extensions.saturating_sub(1);
+			}
+			if self.is_current(entry.slot, entry.generation) {
+				return Some(entry.command);
+			}
 		}
-		Some(command)
+		None
 	}
 }
 
-struct FeedbackDispatcherInner {
+struct FeedbackChannelState {
 	tx: mpsc::Sender<FeedbackCommand>,
-	pending: Arc<StdMutex<PendingFeedback>>,
-	wake: Arc<Notify>,
+	pending: StdMutex<PendingFeedback>,
+	wake: Notify,
 }
 
-impl Drop for FeedbackDispatcherInner {
-	fn drop(&mut self) {
-		let mut state = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-		state.closed = true;
-		drop(state);
-		self.wake.notify_one();
-	}
+fn feedback_channel_registry() -> &'static StdMutex<Vec<Weak<FeedbackChannelState>>> {
+	static REGISTRY: OnceLock<StdMutex<Vec<Weak<FeedbackChannelState>>>> = OnceLock::new();
+	REGISTRY.get_or_init(|| StdMutex::new(Vec::new()))
 }
 
 /// Non-blocking feedback sender that buffers commands on transient channel saturation
@@ -634,53 +717,123 @@ impl Drop for FeedbackDispatcherInner {
 /// `SetLed`, `TriggerEffect`, and per-axis `EnableMotionEvent`); `Extension` commands are
 /// never coalesced and use a separate bounded FIFO budget so floods cannot evict motion
 /// enable requests or rumble stops.
-#[derive(Clone)]
+///
+/// Dispatchers targeting the same client feedback channel share a single flush loop and
+/// track per-slot generations so retired pad instances cannot overtake newer state after
+/// pad replacement (for example, when `gains_haptics` replaces a pad at the same index).
 pub(crate) struct FeedbackDispatcher {
-	inner: Arc<FeedbackDispatcherInner>,
+	shared: Arc<FeedbackChannelState>,
+	slot: u16,
+	generation: u64,
+}
+
+impl Clone for FeedbackDispatcher {
+	fn clone(&self) -> Self {
+		let mut state = self
+			.shared
+			.pending
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		state.active_handles += 1;
+		drop(state);
+		Self {
+			shared: self.shared.clone(),
+			slot: self.slot,
+			generation: self.generation,
+		}
+	}
+}
+
+impl Drop for FeedbackDispatcher {
+	fn drop(&mut self) {
+		let mut state = self
+			.shared
+			.pending
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		state.active_handles = state.active_handles.saturating_sub(1);
+		let should_wake = state.active_handles == 0;
+		drop(state);
+		if should_wake {
+			self.shared.wake.notify_one();
+		}
+	}
 }
 
 impl FeedbackDispatcher {
-	pub(crate) fn new(tx: mpsc::Sender<FeedbackCommand>) -> Self {
-		let pending = Arc::new(StdMutex::new(PendingFeedback::new()));
-		let wake = Arc::new(Notify::new());
-		tokio::spawn(run_feedback_flush_loop(tx.clone(), pending.clone(), wake.clone()));
+	pub(crate) fn new(tx: mpsc::Sender<FeedbackCommand>, slot: u16) -> Self {
+		let mut registry = feedback_channel_registry()
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		registry.retain(|entry| entry.strong_count() > 0);
+
+		for entry in registry.iter() {
+			if let Some(shared) = entry.upgrade()
+				&& shared.tx.same_channel(&tx)
+			{
+				let mut state = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+				if !state.exited {
+					let generation = state.register_slot(slot);
+					drop(state);
+					return Self {
+						shared,
+						slot,
+						generation,
+					};
+				}
+			}
+		}
+
+		let mut pending = PendingFeedback::new();
+		let generation = pending.register_slot(slot);
+		let shared = Arc::new(FeedbackChannelState {
+			tx,
+			pending: StdMutex::new(pending),
+			wake: Notify::new(),
+		});
+		registry.push(Arc::downgrade(&shared));
+		drop(registry);
+
+		tokio::spawn(run_feedback_flush_loop(shared.clone()));
 		Self {
-			inner: Arc::new(FeedbackDispatcherInner { tx, pending, wake }),
+			shared,
+			slot,
+			generation,
 		}
 	}
 
 	pub(crate) fn send(&self, command: FeedbackCommand) {
 		let mut state = self
-			.inner
+			.shared
 			.pending
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		if state.exited || !state.is_current(self.slot, self.generation) {
+			return;
+		}
 		if state.queue.is_empty() {
-			match self.inner.tx.try_send(command) {
+			match self.shared.tx.try_send(command) {
 				Ok(()) => return,
 				Err(mpsc::error::TrySendError::Closed(_)) => return,
 				Err(mpsc::error::TrySendError::Full(cmd)) => {
-					state.push(cmd);
+					state.push(self.slot, self.generation, cmd);
 				},
 			}
 		} else {
-			state.push(command);
+			state.push(self.slot, self.generation, command);
 		}
 		drop(state);
-		self.inner.wake.notify_one();
+		self.shared.wake.notify_one();
 	}
 }
 
-async fn run_feedback_flush_loop(
-	tx: mpsc::Sender<FeedbackCommand>,
-	pending: Arc<StdMutex<PendingFeedback>>,
-	wake: Arc<Notify>,
-) {
+async fn run_feedback_flush_loop(shared: Arc<FeedbackChannelState>) {
 	loop {
 		let has_pending = {
-			let state = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+			let mut state = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 			if state.queue.is_empty() {
-				if state.closed {
+				if state.active_handles == 0 {
+					state.exited = true;
 					return;
 				}
 				false
@@ -690,15 +843,16 @@ async fn run_feedback_flush_loop(
 		};
 
 		if !has_pending {
-			let notified = wake.notified();
+			let notified = shared.wake.notified();
 			tokio::pin!(notified);
 			notified.as_mut().enable();
 			{
-				let state = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+				let mut state = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 				if !state.queue.is_empty() {
 					continue;
 				}
-				if state.closed {
+				if state.active_handles == 0 {
+					state.exited = true;
 					return;
 				}
 			}
@@ -706,15 +860,18 @@ async fn run_feedback_flush_loop(
 			continue;
 		}
 
-		let Ok(permit) = tx.reserve().await else {
+		let Ok(permit) = shared.tx.reserve().await else {
+			let mut state = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+			state.queue.clear();
+			state.pending_extensions = 0;
+			state.exited = true;
 			return;
 		};
 
-		let next = {
-			let mut state = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-			state.pop_front()
-		};
-		if let Some(command) = next {
+		// Send while holding the pending lock so a concurrent fast-path try_send
+		// cannot overtake a reserved flush command on the same channel.
+		let mut state = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		if let Some(command) = state.pop_front() {
 			permit.send(command);
 		}
 	}
@@ -735,11 +892,13 @@ fn request_motion_events(kind: ProfileKind, id: u16, feedback: &FeedbackDispatch
 
 pub(crate) struct Gamepad {
 	/// The virtual pad that buttons, sticks, triggers, touchpad and motion go to.
-	pad: VirtualPad,
+	pad: Pad,
 	/// The client's controller index (0-15).
 	id: u16,
 	/// Non-blocking feedback dispatcher that flushes queued commands when the control channel drains.
 	feedback: FeedbackDispatcher,
+	/// The pad stands in for a wired DualSense, as its client did not play the haptics.
+	lacks_haptics: bool,
 	/// The next touch contact number (7 bits).
 	next_touch_id: u8,
 	/// Where the client's touches go on the virtual pad.
@@ -749,6 +908,39 @@ pub(crate) struct Gamepad {
 	/// A DualSense's sound, and its card, once the client has a pad that plays it.
 	sound: Option<(Arc<PadSound>, PadSoundConfig)>,
 	card: Option<PadCard>,
+}
+
+/// How the virtual pad is made.
+pub(crate) enum Pad {
+	Uhid(VirtualPad),
+	/// A wired DualSense.
+	Usb(UsbPad),
+}
+
+impl Pad {
+	/// Change the state and send it.
+	pub fn update(&self, change: impl FnOnce(&mut PadState)) {
+		match self {
+			Self::Uhid(pad) => pad.update(change),
+			Self::Usb(pad) => pad.update(change),
+		}
+	}
+
+	/// The pad's nodes, once the driver made them (see [`VirtualPad::nodes`]).
+	pub fn nodes(&self) -> Vec<String> {
+		match self {
+			Self::Uhid(pad) => pad.nodes(),
+			Self::Usb(pad) => pad.nodes().to_vec(),
+		}
+	}
+
+	/// The sysfs path of the pad's own sound card, for a wired pad.
+	fn sound_card(&self) -> Option<&str> {
+		match self {
+			Self::Uhid(_) => None,
+			Self::Usb(pad) => pad.sound_card(),
+		}
+	}
 }
 
 /// Where the client's touches go on the virtual pad's touch points ([`PadState::touch`]).
@@ -859,7 +1051,7 @@ impl Gamepad {
 				let sound = PadSound::new(id, config.microphone, feedback_tx.clone());
 				(Arc::new(sound), config)
 			});
-		let feedback = FeedbackDispatcher::new(feedback_tx);
+		let feedback = FeedbackDispatcher::new(feedback_tx, id);
 		let on_feedback = {
 			let feedback_dispatcher = feedback.clone();
 			let sound = sound.as_ref().map(|(sound, _)| sound.clone());
@@ -886,13 +1078,43 @@ impl Gamepad {
 				feedback_dispatcher.send(feedback_command(id, feedback));
 			}
 		};
-		let pad = VirtualPad::new(kind, &name, &phys, mac, on_feedback)
-			.map_err(|e| tracing::warn!("Failed to create gamepad: {e}"))?;
+		let vhci = Vhci::new(vhci::CONTROLLER);
+		let lacks_haptics = config.lacks_haptics(info);
+		if lacks_haptics {
+			tracing::info!(
+				index = info.index,
+				profile = ?kind,
+				"The client does not play the DualSense's haptics, so its pad is not a wired DualSense: some games would not rumble."
+			);
+		}
+		let wired = if kind != ProfileKind::DualSense || config.connection_for(info) != DualSenseConnection::Usb {
+			None
+		} else if !vhci.available() {
+			tracing::info!(
+				"The virtual DualSense is a Bluetooth one: a wired one needs the kernel module vhci-hcd, and write access to its files."
+			);
+			None
+		} else {
+			let (tag, on_feedback) = (device_tag.to_string(), on_feedback.clone());
+			tokio::task::spawn_blocking(move || UsbPad::new(vhci, &tag, mac, on_feedback))
+				.await
+				.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+				.map_err(|e| tracing::warn!("Failed to create a wired DualSense, using a Bluetooth one: {e}"))
+				.ok()
+		};
+		let pad = match wired {
+			Some(pad) => Pad::Usb(pad),
+			None => Pad::Uhid(
+				VirtualPad::new(kind, &name, &phys, mac, on_feedback)
+					.map_err(|e| tracing::warn!("Failed to create gamepad: {e}"))?,
+			),
+		};
 		tracing::info!(
 			index = info.index,
 			client_kind = ?info.kind,
 			capabilities = format_args!("{:#06x}", info.capabilities),
 			profile = ?kind,
+			wired = matches!(pad, Pad::Usb(_)),
 			"Gamepad connected."
 		);
 
@@ -903,6 +1125,7 @@ impl Gamepad {
 			pad,
 			id,
 			feedback,
+			lacks_haptics,
 			number,
 			next_touch_id: 0,
 			touch_layout,
@@ -913,16 +1136,22 @@ impl Gamepad {
 		Ok(gamepad)
 	}
 
+	/// Whether the pad stands in for a wired DualSense, and its client now plays the haptics. When
+	/// the haptics go, the pad stays, as games do not expect it to go.
+	pub fn gains_haptics(&self, info: &GamepadInfo) -> bool {
+		self.lacks_haptics && info.has_haptics()
+	}
+
 	/// The client announced the pad, or announced it again because its sound came or went. A card
 	/// stays as long as the pad, as games do not expect it to go.
 	pub fn set_capabilities(&mut self, info: &GamepadInfo) {
 		let Some((sound, config)) = &self.sound else {
 			return;
 		};
-		let haptics = info.capabilities & pad_sound::HAPTICS_CAPABILITY != 0;
+		let haptics = info.has_haptics();
 		sound.set_haptics(haptics);
 		if haptics && self.card.is_none() {
-			self.card = PadCard::new(&config.socket, self.number, sound.clone())
+			self.card = PadCard::new(&config.socket, self.number, self.pad.sound_card(), sound.clone())
 				.map_err(|e| tracing::warn!("Failed to make a pad's sound card: {e}"))
 				.ok();
 		}
@@ -1090,6 +1319,14 @@ mod tests {
 		assert!(ControllerIdentity::from_bytes(&[16, 0, 0, 0, 0, 0]).is_err());
 	}
 
+	#[test]
+	fn the_dualsense_is_a_wired_pad_by_default() {
+		let config: GamepadConfig = toml::from_str("").unwrap();
+		assert_eq!(config.dualsense, DualSenseConnection::Usb);
+		let config: GamepadConfig = toml::from_str("dualsense = \"bluetooth\"").unwrap();
+		assert_eq!(config.dualsense, DualSenseConnection::Bluetooth);
+	}
+
 	fn info(kind: u8, capabilities: u16) -> GamepadInfo {
 		let mut bytes = vec![0, kind];
 		bytes.extend_from_slice(&capabilities.to_le_bytes());
@@ -1132,6 +1369,47 @@ mod tests {
 		assert_eq!(
 			info(0x03, GYRO).profile(MotionProfile::Dualsense),
 			ProfileKind::SwitchPro
+		);
+	}
+
+	/// The pad for a PlayStation controller, with and without the haptics.
+	fn playstation_pads(config: &str) -> [(ProfileKind, DualSenseConnection); 2] {
+		let config: GamepadConfig = toml::from_str(config).unwrap();
+		[0x80FB, 0x00FB].map(|capabilities| {
+			let info = info(0x02, capabilities);
+			(config.profile_for(&info), config.connection_for(&info))
+		})
+	}
+
+	#[test]
+	fn a_client_without_haptics_gets_a_bluetooth_dualsense() {
+		assert_eq!(
+			playstation_pads(""),
+			[
+				(ProfileKind::DualSense, DualSenseConnection::Usb),
+				(ProfileKind::DualSense, DualSenseConnection::Bluetooth),
+			]
+		);
+	}
+
+	#[test]
+	fn a_bluetooth_dualsense_does_not_depend_on_the_haptics() {
+		assert_eq!(
+			playstation_pads("dualsense = \"bluetooth\""),
+			[(ProfileKind::DualSense, DualSenseConnection::Bluetooth); 2]
+		);
+	}
+
+	#[test]
+	fn a_dualsense_the_client_picked_stays_one_without_haptics() {
+		let config = GamepadConfig {
+			profile_override: Some(ProfileKind::DualSense),
+			..Default::default()
+		};
+		assert_eq!(config.profile_for(&info(0x02, 0x00FB)), ProfileKind::DualSense);
+		assert_eq!(
+			config.connection_for(&info(0x02, 0x00FB)),
+			DualSenseConnection::Bluetooth
 		);
 	}
 
@@ -1179,8 +1457,8 @@ mod tests {
 		}
 
 		// Connect a motion-capable pad (DualSense) while the channel is completely full.
-		let dispatcher = FeedbackDispatcher::new(feedback_tx);
 		let pad_id = 1u16;
+		let dispatcher = FeedbackDispatcher::new(feedback_tx, pad_id);
 		request_motion_events(ProfileKind::DualSense, pad_id, &dispatcher);
 
 		// Queue a rumble start followed by a rumble stop while still saturated, plus a
@@ -1274,7 +1552,7 @@ mod tests {
 			})
 			.unwrap();
 
-		let dispatcher = FeedbackDispatcher::new(feedback_tx);
+		let dispatcher = FeedbackDispatcher::new(feedback_tx, 0);
 		// Queue two distinct Extension messages with the exact same kind.
 		dispatcher.send(FeedbackCommand::Extension {
 			kind: STEAM_SETTINGS_MESSAGE,
@@ -1327,5 +1605,102 @@ mod tests {
 		assert_eq!(extensions, vec![vec![1, 2, 3], vec![4, 5, 6]]);
 		assert_eq!(leds, vec![(40, 50, 60)]);
 		assert_eq!(rumbles, vec![(0, 0)]);
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn pad_replacement_prevents_retired_rumble_from_overtaking_newer_state() {
+		const PRODUCTION_FEEDBACK_CAPACITY: usize = 64;
+		let (feedback_tx, mut feedback_rx) = mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+		let pad_id = 1u16;
+		let other_pad_id = 2u16;
+
+		// Fill all 64 slots of the client feedback channel.
+		for i in 0..PRODUCTION_FEEDBACK_CAPACITY {
+			feedback_tx
+				.try_send(FeedbackCommand::Extension {
+					kind: STEAM_HAPTIC_MESSAGE,
+					body: vec![i as u8],
+				})
+				.unwrap();
+		}
+
+		// Queue pending feedback for pad 1 and an unrelated pad 2 on the same client channel,
+		// then retire pad 1's dispatcher (as happens when `gains_haptics` replaces a pad).
+		let old_dispatcher = FeedbackDispatcher::new(feedback_tx.clone(), pad_id);
+		let other_dispatcher = FeedbackDispatcher::new(feedback_tx.clone(), other_pad_id);
+		old_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 45_000,
+			high_frequency: 45_000,
+		}));
+		other_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: other_pad_id,
+			low_frequency: 12_000,
+			high_frequency: 12_000,
+		}));
+		drop(old_dispatcher);
+
+		// Before yielding, free three slots and replace pad 1 with a fresh dispatcher on
+		// the same client sender, requesting both DualSense motion axes and rumble 0.
+		for _ in 0..3 {
+			feedback_rx.try_recv().unwrap();
+		}
+		let replacement = FeedbackDispatcher::new(feedback_tx.clone(), pad_id);
+		request_motion_events(ProfileKind::DualSense, pad_id, &replacement);
+		replacement.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 0,
+			high_frequency: 0,
+		}));
+
+		// Drop all senders and drain the channel.
+		drop(replacement);
+		drop(other_dispatcher);
+		drop(feedback_tx);
+
+		let mut enabled_motion_axes = Vec::new();
+		let mut pad_rumbles = Vec::new();
+		let mut other_pad_rumbles = Vec::new();
+		while let Some(command) = tokio::time::timeout(std::time::Duration::from_secs(1), feedback_rx.recv())
+			.await
+			.expect("feedback drain should not stall")
+		{
+			match command {
+				FeedbackCommand::EnableMotionEvent(cmd) if cmd.id == pad_id => {
+					enabled_motion_axes.push((cmd.motion_type, cmd.report_rate));
+				},
+				FeedbackCommand::Rumble(cmd) if cmd.id == pad_id => {
+					pad_rumbles.push((cmd.low_frequency, cmd.high_frequency));
+				},
+				FeedbackCommand::Rumble(cmd) if cmd.id == other_pad_id => {
+					other_pad_rumbles.push((cmd.low_frequency, cmd.high_frequency));
+				},
+				_ => {},
+			}
+		}
+
+		assert_eq!(
+			enabled_motion_axes,
+			vec![
+				(MotionType::Acceleration as u8, 100),
+				(MotionType::Gyroscope as u8, 100),
+			],
+			"both DualSense motion axes must arrive for the replacement pad"
+		);
+		assert_eq!(
+			pad_rumbles.last().copied(),
+			Some((0, 0)),
+			"retired rumble must not overtake the replacement pad's zero rumble"
+		);
+		assert_eq!(
+			pad_rumbles,
+			vec![(0, 0)],
+			"stale queued rumble from the retired pad should be superseded"
+		);
+		assert_eq!(
+			other_pad_rumbles,
+			vec![(12_000, 12_000)],
+			"replacing pad 1 must not discard pending feedback for other slots on the same client"
+		);
 	}
 }

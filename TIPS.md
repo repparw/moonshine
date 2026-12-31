@@ -12,19 +12,32 @@ See the [Configuration](README.md#configuration) section of the README for the c
   - [Run Flatpak Bottles inside Moonshine's compositor](#run-flatpak-bottles-inside-moonshines-compositor)
 - **Controllers and profiles**
   - [Keep the stream's gamepads away from the desktop](#keep-the-streams-gamepads-away-from-the-desktop)
+  - [Use the gyro of a Steam Deck](#use-the-gyro-of-a-steam-deck)
   - [Requirements of the sandbox](#requirements-of-the-sandbox)
+  - [Get rumble on a DualSense with GE-Proton](#get-rumble-on-a-dualsense-with-ge-proton)
+  - [Use a Bluetooth virtual DualSense](#use-a-bluetooth-virtual-dualsense)
   - [Use another Steam account in the stream](#use-another-steam-account-in-the-stream)
 - **Games**
   - [Run games in high-performance mode](#run-games-in-high-performance-mode)
   - [Use Gamescope with the client's resolution](#use-gamescope-with-the-clients-resolution)
 - **Host**
   - [Prevent the host from suspending while streaming](#prevent-the-host-from-suspending-while-streaming)
-  - [Run a desktop environment for a full remote desktop](#run-a-desktop-environment-for-a-full-remote-desktop)
+  - [Put the host to sleep, restart or shut it down from a client](#put-the-host-to-sleep-restart-or-shut-it-down-from-a-client)
+  - [Send files to and from a client](#send-files-to-and-from-a-client)
+  - [Save clips of your game (Stream DVR)](#save-clips-of-your-game-stream-dvr)
+  - [Night mode for quiet listening](#night-mode-for-quiet-listening)
+  - [Surround sound on headphones](#surround-sound-on-headphones)
+  - [Share folders with clients](#share-folders-with-clients)
+  - [Pause the game from a client](#pause-the-game-from-a-client)
   - [Run commands on the host from a client](#run-commands-on-the-host-from-a-client)
+  - [Run a desktop environment for a full remote desktop](#run-a-desktop-environment-for-a-full-remote-desktop)
+  - [Limit the stream of one application](#limit-the-stream-of-one-application)
 - **Troubleshooting and tools**
   - [Debug a failing application](#debug-a-failing-application)
   - [Watch per-frame timings from another program](#watch-per-frame-timings-from-another-program)
+  - [The browser stream stops in Firefox](#the-browser-stream-stops-in-firefox)
   - [Open the control panel through a reverse proxy](#open-the-control-panel-through-a-reverse-proxy)
+  - [Close a game from another device](#close-a-game-from-another-device)
   - [Pair a client from the command line](#pair-a-client-from-the-command-line)
 
 ## Steam and launchers
@@ -167,6 +180,25 @@ Limits:
 - Some kernels have no CUSE, such as Unraid's. When there is no `/dev/cuse`, the sandbox gets the real `/dev/uinput`, if Moonshine can write to it, and the virtual controllers that appear while the application runs. They are not marked as the stream's: other sessions and the desktop can get them too. Moonshine logs a warning.
 - The sandbox is not a security boundary. The application still has your files and your session bus.
 
+### Use the gyro of a Steam Deck
+
+#### How to
+
+In Game Mode, Steam gives Moonlight only a virtual Xbox pad, which has no gyro. To give Moonlight the Deck's own controller, use Moonlight 6.2 or later, and run this on the Deck in desktop mode:
+
+```sh
+flatpak override --user \
+  --env=SDL_GAMECONTROLLER_IGNORE_DEVICES=0x28de/0x11ff \
+  --env=SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=0 \
+  com.moonlight_stream.Moonlight
+```
+
+#### Details
+
+Steam tells the programs it starts to ignore the Deck's own controller. The first variable replaces that list with Steam's virtual Xbox pad only. The second one makes Moonlight ignore the virtual pad: without it, the game sees two controllers.
+
+Steam's controller layout for Moonlight on the Deck then has no effect in the stream. To undo this, run `flatpak override --user --reset com.moonlight_stream.Moonlight`, which also removes your other overrides for Moonlight.
+
 ### Requirements of the sandbox
 
 Moonshine needs bubblewrap (`bwrap`), and bubblewrap needs unprivileged user namespaces. Moonshine does not start when it cannot make a sandbox, and a sandbox in it (Steam's games run in one). `moonshine healthcheck` shows the cause.
@@ -179,6 +211,43 @@ The sandbox has some effects on applications:
 - Programs that need setuid or file capabilities do not work in it, because bubblewrap sets `NO_NEW_PRIVS`. Examples are `sudo`, `pkexec`, snap applications, and the capabilities of `gamescope`. Pre and post commands run outside the sandbox, so they can use `sudo` and `pkexec`.
 - AppImages cannot mount themselves (that needs the setuid `fusermount`). Moonshine sets `APPIMAGE_EXTRACT_AND_RUN=1`, so an AppImage extracts itself to a temporary folder at each start. For a large AppImage, that is slow: extract it once with `--appimage-extract`, and use `squashfs-root/AppRun` as the command.
 - When Moonshine stops, the application in the sandbox stops too.
+
+### Get rumble on a DualSense with GE-Proton
+
+#### How to
+
+If a DualSense does not rumble in a game that runs with GE-Proton, your client probably does not play the DualSense's haptics. Set this environment variable for the game, for example in its Steam launch options:
+
+```
+PROTON_DUALSENSE_BT_AS_USB=0 %command%
+```
+
+A client that plays the haptics does not need this: it gets the wired DualSense.
+
+#### Details
+
+A game can use a wired DualSense in two ways: it sends ordinary rumble, or it plays the haptics as sound. Some games, such as God of War Ragnarök, do only the second. Most clients cannot play that sound, and the pad would then not vibrate at all. So Moonshine makes a Bluetooth DualSense for a client that does not announce the haptics, and the games send it ordinary rumble.
+
+But GE-Proton shows a Bluetooth DualSense to games as a wired one, so these games do not rumble on it either. The variable turns that off. Some games only know a wired DualSense, so set it only for the games that need it.
+
+### Use a Bluetooth virtual DualSense
+
+#### How to
+
+For a client that plays the DualSense's haptics, Moonshine's virtual DualSense is a wired pad. If a game does not work with it, use a Bluetooth one. Set this in the configuration file, and restart Moonshine:
+
+```toml
+[stream.control.gamepad]
+dualsense = "bluetooth"
+```
+
+The wired pad needs the kernel module `vhci-hcd`, which Moonshine's packages load, and write access to `/sys/devices/platform/vhci_hcd.0/attach` and `detach`, which `60-moonshine.rules` gives to the `moonshine` group. Without them, Moonshine makes the Bluetooth pad, and writes that in its log.
+
+#### Details
+
+`vhci-hcd` is the kernel's USB/IP driver. Moonshine emulates the USB device and attaches it on the same computer, with no network. The kernel then makes the same devices as for a real pad: a USB HID device and a USB sound card. Wine and Proton look for the sound card that has the same USB parent as the pad, so Moonshine gives its own card for the pad the USB card's place in sysfs. The game plays to Moonshine's card, not to the USB one.
+
+The USB sound card only has to exist, so it refuses to play or record. The rule `72-moonshine-isolation.rules` tells the desktop's sound server to ignore it.
 
 ### Use another Steam account in the stream
 
@@ -449,6 +518,11 @@ Other compositors work the same way, for example `["/usr/bin/sway"]`.
 
 - Leave `steam_integration` off. With it on, only Steam windows get focus and keyboard input.
 - Run the nested compositor as a Wayland client, not as an X11 client. Moonshine gives a Wayland window the resolution of the stream, but it keeps an X11 window at the size the window asks for. The X11 backend of COSMIC asks for 1280x800, so the desktop stays at that size. `COSMIC_BACKEND = "winit"` makes COSMIC use its Wayland backend.
+- Screen sharing and screen recording go through the session's own PipeWire, not through your desktop's.
+- Tasks that need an administrator do not work, such as `sudo` or a system-wide Flatpak installation: the sandbox does not allow programs to get more rights, and there is no password prompt. Do them outside the stream, for example over SSH. Flatpak installations with `--user` do not need this.
+- Flatpak applications cannot use the document portal, which gives them files outside their own folders. Give an application the folder instead, for example `flatpak override --user --filesystem=~/Documents <application>`.
+- KDE Plasma ignores the scale in its own display settings when it is nested. Set the scale in Nightjar instead (**PC display scaling**), before the desktop starts.
+- KDE Plasma's settings show no mouse or touchpad: the client sends the input, so change the speed there.
 
 ### Limit the stream of one application
 
@@ -519,6 +593,11 @@ Then read it, for example with `socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/moonshine/
 
 The socket sends one JSON object per line: `stream_started`, then one `frame` for each encoded frame with the time of each pipeline stage in microseconds, then `stream_stopped`.
 Only the user that runs Moonshine can open the socket. [`src/stats_socket.rs`](src/stats_socket.rs) describes the format.
+
+### The browser stream stops in Firefox
+
+Use Firefox 155 or later, or a browser such as Chromium.
+Older versions, such as Firefox 153 ESR, lose packets when a large frame arrives. The stream can then stop at 0 fps.
 
 ### Open the control panel through a reverse proxy
 
