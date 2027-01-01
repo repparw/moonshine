@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 
 use self::gamepad::ControllerIdentity;
+use self::gamepad::FeedbackDispatcher;
 use self::gamepad::Gamepad;
 use self::gamepad::GamepadConfig;
 use self::pad_sound::{PadSoundConfig, PadSoundMessage};
@@ -1143,7 +1144,7 @@ struct PreparedPad {
 	/// The pad's kind; an arrival that asks for another kind gets a new pad.
 	profile: virtual_pad::ProfileKind,
 	/// Where the pad's feedback goes once the controller arrives.
-	client: watch::Sender<Option<mpsc::Sender<FeedbackCommand>>>,
+	client: watch::Sender<Option<FeedbackDispatcher>>,
 }
 
 impl PreparedPad {
@@ -1152,7 +1153,7 @@ impl PreparedPad {
 	/// client is there.
 	fn relay(profile: virtual_pad::ProfileKind) -> (Self, mpsc::Sender<FeedbackCommand>) {
 		let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(64);
-		let (client, mut client_rx) = watch::channel::<Option<mpsc::Sender<FeedbackCommand>>>(None);
+		let (client, mut client_rx) = watch::channel::<Option<FeedbackDispatcher>>(None);
 		tokio::task::spawn_local(async move {
 			let mut waiting = Vec::new();
 			loop {
@@ -1162,7 +1163,10 @@ impl PreparedPad {
 						let target = client_rx.borrow().clone();
 						match target {
 							Some(target) => {
-								let _ = target.send(command).await;
+								if target.is_retired() {
+									return;
+								}
+								target.send(command);
 							},
 							None => {
 								if matches!(command, FeedbackCommand::EnableMotionEvent(_)) {
@@ -1176,19 +1180,28 @@ impl PreparedPad {
 							// The pad was given to its controller or dropped; pass on what is left.
 							let target = client_rx.borrow().clone();
 							if let Some(target) = target {
+								if target.is_retired() {
+									return;
+								}
 								for command in waiting.drain(..) {
-									let _ = target.send(command).await;
+									target.send(command);
 								}
 								while let Some(command) = feedback_rx.recv().await {
-									let _ = target.send(command).await;
+									if target.is_retired() {
+										return;
+									}
+									target.send(command);
 								}
 							}
 							return;
 						}
 						let target = client_rx.borrow_and_update().clone();
 						if let Some(target) = target {
+							if target.is_retired() {
+								return;
+							}
 							for command in waiting.drain(..) {
-								let _ = target.send(command).await;
+								target.send(command);
 							}
 						}
 					},
@@ -1196,6 +1209,13 @@ impl PreparedPad {
 			}
 		});
 		(Self { profile, client }, feedback_tx)
+	}
+
+	/// Bind this prepared pad's relay to the client's feedback channel at the slot boundary,
+	/// so a subsequent direct replacement retires any still-queued relay feedback.
+	fn bind(self, feedback_tx: mpsc::Sender<FeedbackCommand>, slot: u16) {
+		let dispatcher = FeedbackDispatcher::new(feedback_tx, slot);
+		self.client.send_replace(Some(dispatcher));
 	}
 }
 
@@ -1228,7 +1248,7 @@ impl GamepadSlot {
 				index = self.index,
 				"The client's controller takes the pad prepared at launch."
 			);
-			prepared.client.send_replace(Some(feedback_tx.clone()));
+			prepared.bind(feedback_tx.clone(), u16::from(self.index));
 		}
 	}
 
@@ -2330,5 +2350,156 @@ mod tests {
 			"evicted pointer 0 UP must be resynchronized via CANCEL_ALL so contact 0 ends inactive"
 		);
 		assert!(!pad.touch[1].active, "pointer 1 ended on UP and must also be inactive");
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn prepared_pad_relay_retires_stale_feedback_on_direct_replacement() {
+		use super::gamepad::{FeedbackDispatcher, request_motion_events};
+		use super::virtual_pad::ProfileKind;
+		use crate::session::stream::control::FeedbackCommand;
+		use crate::session::stream::control::feedback::RumbleCommand;
+
+		const PRODUCTION_FEEDBACK_CAPACITY: usize = 64;
+		let local = tokio::task::LocalSet::new();
+		local
+			.run_until(async {
+				let (client_tx, mut client_rx) = tokio::sync::mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+				let pad_id = 1u16;
+
+				// Prepare a pad relay and bind it to the client channel as in GamepadSlot::take.
+				let (prepared, relay_tx) = super::PreparedPad::relay(ProfileKind::DualSense);
+				let old_dispatcher = FeedbackDispatcher::new(relay_tx, pad_id);
+				prepared.bind(client_tx.clone(), pad_id);
+
+				// Queue 45000 via the relay, drop the old dispatcher, then send motion requests
+				// and rumble 0 through a direct replacement before yielding (even with an empty client channel).
+				old_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+					id: pad_id,
+					low_frequency: 45_000,
+					high_frequency: 45_000,
+				}));
+				drop(old_dispatcher);
+
+				let replacement = FeedbackDispatcher::new(client_tx.clone(), pad_id);
+				request_motion_events(ProfileKind::DualSense, pad_id, &replacement);
+				replacement.send(FeedbackCommand::Rumble(RumbleCommand {
+					id: pad_id,
+					low_frequency: 0,
+					high_frequency: 0,
+				}));
+				drop(replacement);
+				drop(client_tx);
+
+				let mut enabled_motion_axes = Vec::new();
+				let mut pad_rumbles = Vec::new();
+				while let Some(command) = tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.recv())
+					.await
+					.expect("client feedback drain should not stall")
+				{
+					match command {
+						FeedbackCommand::EnableMotionEvent(cmd) if cmd.id == pad_id => {
+							enabled_motion_axes.push((cmd.motion_type, cmd.report_rate));
+						},
+						FeedbackCommand::Rumble(cmd) if cmd.id == pad_id => {
+							pad_rumbles.push((cmd.low_frequency, cmd.high_frequency));
+						},
+						_ => {},
+					}
+				}
+
+				assert_eq!(
+					enabled_motion_axes,
+					vec![(1, 100), (2, 100)],
+					"both DualSense motion axes must arrive for the direct replacement pad"
+				);
+				assert_eq!(
+					pad_rumbles,
+					vec![(0, 0)],
+					"stale relay rumble 45000 must be retired at the client slot boundary and never overtake 0"
+				);
+			})
+			.await;
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn prepared_pad_relay_reissues_stop_when_start_already_reached_client() {
+		use super::gamepad::{FeedbackDispatcher, request_motion_events};
+		use super::virtual_pad::ProfileKind;
+		use crate::session::stream::control::FeedbackCommand;
+		use crate::session::stream::control::feedback::RumbleCommand;
+
+		const PRODUCTION_FEEDBACK_CAPACITY: usize = 64;
+		let local = tokio::task::LocalSet::new();
+		local
+			.run_until(async {
+				let (client_tx, mut client_rx) = tokio::sync::mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+				let pad_id = 1u16;
+
+				let (prepared, relay_tx) = super::PreparedPad::relay(ProfileKind::DualSense);
+				let old_dispatcher = FeedbackDispatcher::new(relay_tx, pad_id);
+				prepared.bind(client_tx.clone(), pad_id);
+
+				// Send rumble 45000 through the relay and let it reach the client channel.
+				old_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+					id: pad_id,
+					low_frequency: 45_000,
+					high_frequency: 45_000,
+				}));
+				let first = tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.recv())
+					.await
+					.expect("initial relay rumble should reach client")
+					.expect("client channel should remain open");
+				assert!(matches!(
+					first,
+					FeedbackCommand::Rumble(RumbleCommand {
+						id: 1,
+						low_frequency: 45_000,
+						high_frequency: 45_000
+					})
+				));
+
+				// Queue stop via the relay, drop the old dispatcher, and before yielding replace
+				// directly with motion requests only (no new rumble).
+				old_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+					id: pad_id,
+					low_frequency: 0,
+					high_frequency: 0,
+				}));
+				drop(old_dispatcher);
+
+				let replacement = FeedbackDispatcher::new(client_tx.clone(), pad_id);
+				request_motion_events(ProfileKind::DualSense, pad_id, &replacement);
+				drop(replacement);
+				drop(client_tx);
+
+				let mut enabled_motion_axes = Vec::new();
+				let mut pad_rumbles = Vec::new();
+				while let Some(command) = tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.recv())
+					.await
+					.expect("client feedback drain should not stall")
+				{
+					match command {
+						FeedbackCommand::EnableMotionEvent(cmd) if cmd.id == pad_id => {
+							enabled_motion_axes.push((cmd.motion_type, cmd.report_rate));
+						},
+						FeedbackCommand::Rumble(cmd) if cmd.id == pad_id => {
+							pad_rumbles.push((cmd.low_frequency, cmd.high_frequency));
+						},
+						_ => {},
+					}
+				}
+
+				assert_eq!(
+					pad_rumbles,
+					vec![(0, 0)],
+					"replacement must reissue a single stop when the relay's start already reached the client"
+				);
+				assert_eq!(
+					enabled_motion_axes,
+					vec![(1, 100), (2, 100)],
+					"both DualSense motion axes must arrive for the replacement pad"
+				);
+			})
+			.await;
 	}
 }

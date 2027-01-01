@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize};
@@ -605,6 +605,25 @@ fn replaceable_feedback_key(command: &FeedbackCommand) -> Option<ReplaceableFeed
 	}
 }
 
+enum SentMotorEffect {
+	Rumble { slot: u16, active: bool },
+	TriggerRumble { slot: u16, active: bool },
+}
+
+fn sent_motor_effect(command: &FeedbackCommand) -> Option<SentMotorEffect> {
+	match command {
+		FeedbackCommand::Rumble(cmd) => Some(SentMotorEffect::Rumble {
+			slot: cmd.id,
+			active: cmd.low_frequency != 0 || cmd.high_frequency != 0,
+		}),
+		FeedbackCommand::RumbleTriggers(cmd) => Some(SentMotorEffect::TriggerRumble {
+			slot: cmd.id,
+			active: cmd.left != 0 || cmd.right != 0,
+		}),
+		_ => None,
+	}
+}
+
 struct PendingFeedbackEntry {
 	slot: u16,
 	generation: u64,
@@ -616,6 +635,8 @@ struct PendingFeedback {
 	pending_extensions: usize,
 	active_handles: usize,
 	slot_generations: HashMap<u16, u64>,
+	slot_active_rumble: HashSet<u16>,
+	slot_active_trigger_rumble: HashSet<u16>,
 	exited: bool,
 }
 
@@ -626,7 +647,27 @@ impl PendingFeedback {
 			pending_extensions: 0,
 			active_handles: 0,
 			slot_generations: HashMap::new(),
+			slot_active_rumble: HashSet::new(),
+			slot_active_trigger_rumble: HashSet::new(),
 			exited: false,
+		}
+	}
+
+	fn record_sent(&mut self, effect: Option<SentMotorEffect>) {
+		match effect {
+			Some(SentMotorEffect::Rumble { slot, active: true }) => {
+				self.slot_active_rumble.insert(slot);
+			},
+			Some(SentMotorEffect::Rumble { slot, active: false }) => {
+				self.slot_active_rumble.remove(&slot);
+			},
+			Some(SentMotorEffect::TriggerRumble { slot, active: true }) => {
+				self.slot_active_trigger_rumble.insert(slot);
+			},
+			Some(SentMotorEffect::TriggerRumble { slot, active: false }) => {
+				self.slot_active_trigger_rumble.remove(&slot);
+			},
+			None => {},
 		}
 	}
 
@@ -634,13 +675,62 @@ impl PendingFeedback {
 		let generation = self.slot_generations.entry(slot).or_insert(0);
 		*generation += 1;
 		let current_gen = *generation;
-		self.queue.retain(|entry| {
-			let keep = entry.slot != slot || entry.generation == current_gen;
-			if !keep && replaceable_feedback_key(&entry.command).is_none() {
+		let needs_rumble_stop = self.slot_active_rumble.contains(&slot);
+		let needs_trigger_stop = self.slot_active_trigger_rumble.contains(&slot);
+		let mut preserved_rumble_stop = false;
+		let mut preserved_trigger_stop = false;
+
+		self.queue.retain_mut(|entry| {
+			if entry.slot != slot || entry.generation == current_gen {
+				return true;
+			}
+			if needs_rumble_stop
+				&& matches!(
+					entry.command,
+					FeedbackCommand::Rumble(ref cmd) if cmd.low_frequency == 0 && cmd.high_frequency == 0
+				) {
+				entry.generation = current_gen;
+				preserved_rumble_stop = true;
+				return true;
+			}
+			if needs_trigger_stop
+				&& matches!(
+					entry.command,
+					FeedbackCommand::RumbleTriggers(ref cmd) if cmd.left == 0 && cmd.right == 0
+				) {
+				entry.generation = current_gen;
+				preserved_trigger_stop = true;
+				return true;
+			}
+			if replaceable_feedback_key(&entry.command).is_none() {
 				self.pending_extensions = self.pending_extensions.saturating_sub(1);
 			}
-			keep
+			false
 		});
+
+		if needs_rumble_stop && !preserved_rumble_stop {
+			self.push(
+				slot,
+				current_gen,
+				FeedbackCommand::Rumble(RumbleCommand {
+					id: slot,
+					low_frequency: 0,
+					high_frequency: 0,
+				}),
+			);
+		}
+		if needs_trigger_stop && !preserved_trigger_stop {
+			self.push(
+				slot,
+				current_gen,
+				FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+					id: slot,
+					left: 0,
+					right: 0,
+				}),
+			);
+		}
+
 		self.active_handles += 1;
 		current_gen
 	}
@@ -774,7 +864,11 @@ impl FeedbackDispatcher {
 				let mut state = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 				if !state.exited {
 					let generation = state.register_slot(slot);
+					let should_wake = !state.queue.is_empty();
 					drop(state);
+					if should_wake {
+						shared.wake.notify_one();
+					}
 					return Self {
 						shared,
 						slot,
@@ -802,6 +896,15 @@ impl FeedbackDispatcher {
 		}
 	}
 
+	pub(crate) fn is_retired(&self) -> bool {
+		let state = self
+			.shared
+			.pending
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		state.exited || !state.is_current(self.slot, self.generation)
+	}
+
 	pub(crate) fn send(&self, command: FeedbackCommand) {
 		let mut state = self
 			.shared
@@ -812,8 +915,12 @@ impl FeedbackDispatcher {
 			return;
 		}
 		if state.queue.is_empty() {
+			let effect = sent_motor_effect(&command);
 			match self.shared.tx.try_send(command) {
-				Ok(()) => return,
+				Ok(()) => {
+					state.record_sent(effect);
+					return;
+				},
 				Err(mpsc::error::TrySendError::Closed(_)) => return,
 				Err(mpsc::error::TrySendError::Full(cmd)) => {
 					state.push(self.slot, self.generation, cmd);
@@ -872,12 +979,13 @@ async fn run_feedback_flush_loop(shared: Arc<FeedbackChannelState>) {
 		// cannot overtake a reserved flush command on the same channel.
 		let mut state = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 		if let Some(command) = state.pop_front() {
+			state.record_sent(sent_motor_effect(&command));
 			permit.send(command);
 		}
 	}
 }
 
-fn request_motion_events(kind: ProfileKind, id: u16, feedback: &FeedbackDispatcher) {
+pub(super) fn request_motion_events(kind: ProfileKind, id: u16, feedback: &FeedbackDispatcher) {
 	if kind.has_motion() {
 		// Ask the client for gyroscope and accelerometer events.
 		for motion_type in [MotionType::Acceleration, MotionType::Gyroscope] {
@@ -1701,6 +1809,74 @@ mod tests {
 			other_pad_rumbles,
 			vec![(12_000, 12_000)],
 			"replacing pad 1 must not discard pending feedback for other slots on the same client"
+		);
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn pad_replacement_preserves_queued_stop_when_start_already_got_through() {
+		const PRODUCTION_FEEDBACK_CAPACITY: usize = 64;
+		let (feedback_tx, mut feedback_rx) = mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+		let pad_id = 1u16;
+
+		// Send rumble 45000 (gets through into the channel), fill the remaining 63 slots,
+		// then queue rumble 0 and drop the old dispatcher.
+		let old_dispatcher = FeedbackDispatcher::new(feedback_tx.clone(), pad_id);
+		old_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 45_000,
+			high_frequency: 45_000,
+		}));
+		for i in 0..(PRODUCTION_FEEDBACK_CAPACITY - 1) {
+			feedback_tx
+				.try_send(FeedbackCommand::Extension {
+					kind: STEAM_HAPTIC_MESSAGE,
+					body: vec![i as u8],
+				})
+				.unwrap();
+		}
+		old_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 0,
+			high_frequency: 0,
+		}));
+		drop(old_dispatcher);
+
+		// Before yielding, replace the same slot and only request motion events (as Gamepad::new does),
+		// without sending any new rumble.
+		let replacement = FeedbackDispatcher::new(feedback_tx.clone(), pad_id);
+		request_motion_events(ProfileKind::DualSense, pad_id, &replacement);
+		drop(replacement);
+		drop(feedback_tx);
+
+		let mut enabled_motion_axes = Vec::new();
+		let mut pad_rumbles = Vec::new();
+		while let Some(command) = tokio::time::timeout(std::time::Duration::from_secs(1), feedback_rx.recv())
+			.await
+			.expect("feedback drain should not stall")
+		{
+			match command {
+				FeedbackCommand::EnableMotionEvent(cmd) if cmd.id == pad_id => {
+					enabled_motion_axes.push((cmd.motion_type, cmd.report_rate));
+				},
+				FeedbackCommand::Rumble(cmd) if cmd.id == pad_id => {
+					pad_rumbles.push((cmd.low_frequency, cmd.high_frequency));
+				},
+				_ => {},
+			}
+		}
+
+		assert_eq!(
+			pad_rumbles,
+			vec![(45_000, 45_000), (0, 0)],
+			"queued stop must be preserved on replacement when the start already reached the client channel"
+		);
+		assert_eq!(
+			enabled_motion_axes,
+			vec![
+				(MotionType::Acceleration as u8, 100),
+				(MotionType::Gyroscope as u8, 100),
+			],
+			"both DualSense motion axes must still arrive for the replacement pad"
 		);
 	}
 }
