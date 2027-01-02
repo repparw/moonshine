@@ -349,27 +349,44 @@ impl GamepadQueueState {
 			});
 			self.lifecycle_events += 1;
 		} else {
-			self.resync_lifecycle(feedback, affected_mask, incoming_dirty_mask);
+			self.resync_lifecycle(event, feedback, affected_mask, incoming_dirty_mask);
 		}
 	}
 
 	fn resync_lifecycle(
 		&mut self,
+		overflowing_event: GamepadQueueEvent,
 		feedback: mpsc::Sender<FeedbackCommand>,
 		incoming_affected_mask: u16,
 		incoming_dirty_mask: u16,
 	) {
 		let mut reset_mask = incoming_affected_mask;
+		let mut identity_mask = match &overflowing_event {
+			GamepadQueueEvent::Input(InputEvent::ControllerIdentity(identity))
+				if (identity.index as usize) < MAX_GAMEPAD_SLOTS =>
+			{
+				1u16 << identity.index
+			},
+			_ => 0,
+		};
 		let mut dirty_update_mask = incoming_dirty_mask;
 		let mut dropped_touch_mask = 0u16;
 		for entry in &self.entries {
 			match entry.kind {
 				QueueEntryKind::Lifecycle { affected_mask } => {
 					reset_mask |= affected_mask;
-					if let GamepadQueueEvent::Input(InputEvent::GamepadUpdate(update)) = &entry.event
-						&& (update.index as usize) < MAX_GAMEPAD_SLOTS
-					{
-						dirty_update_mask |= 1 << update.index;
+					match &entry.event {
+						GamepadQueueEvent::Input(InputEvent::ControllerIdentity(identity))
+							if (identity.index as usize) < MAX_GAMEPAD_SLOTS =>
+						{
+							identity_mask |= 1u16 << identity.index;
+						},
+						GamepadQueueEvent::Input(InputEvent::GamepadUpdate(update))
+							if (update.index as usize) < MAX_GAMEPAD_SLOTS =>
+						{
+							dirty_update_mask |= 1 << update.index;
+						},
+						_ => {},
 					}
 				},
 				QueueEntryKind::Update { slot } => {
@@ -389,6 +406,7 @@ impl GamepadQueueState {
 		tracing::warn!(
 			dropped_entries = self.entries.len(),
 			reset_mask = format_args!("{reset_mask:#06x}"),
+			identity_mask = format_args!("{identity_mask:#06x}"),
 			connected_mask = format_args!("{:#06x}", self.connected_mask),
 			"Gamepad lifecycle queue overflowed; collapsing backlog with resync."
 		);
@@ -417,23 +435,23 @@ impl GamepadQueueState {
 
 		for slot in 0..MAX_GAMEPAD_SLOTS {
 			let bit = 1u16 << slot;
-			if (reset_mask & bit) != 0 && (self.connected_mask & bit) != 0 {
-				if let Some(identity) = self.latest_identity[slot] {
-					self.entries.push_back(QueueEntry {
-						event: GamepadQueueEvent::Input(InputEvent::ControllerIdentity(identity)),
-						feedback: feedback.clone(),
-						kind: QueueEntryKind::Lifecycle { affected_mask: bit },
-					});
-					self.lifecycle_events += 1;
-				}
-				if let Some(info) = self.latest_info[slot].clone() {
-					self.entries.push_back(QueueEntry {
-						event: GamepadQueueEvent::Input(InputEvent::GamepadInfo(info)),
-						feedback: feedback.clone(),
-						kind: QueueEntryKind::Lifecycle { affected_mask: bit },
-					});
-					self.lifecycle_events += 1;
-				}
+			let replay_info = (reset_mask & bit) != 0 && (self.connected_mask & bit) != 0;
+			let replay_identity = (identity_mask & bit) != 0 || replay_info;
+			if replay_identity && let Some(identity) = self.latest_identity[slot] {
+				self.entries.push_back(QueueEntry {
+					event: GamepadQueueEvent::Input(InputEvent::ControllerIdentity(identity)),
+					feedback: feedback.clone(),
+					kind: QueueEntryKind::Lifecycle { affected_mask: 0 },
+				});
+				self.lifecycle_events += 1;
+			}
+			if replay_info && let Some(info) = self.latest_info[slot].clone() {
+				self.entries.push_back(QueueEntry {
+					event: GamepadQueueEvent::Input(InputEvent::GamepadInfo(info)),
+					feedback: feedback.clone(),
+					kind: QueueEntryKind::Lifecycle { affected_mask: bit },
+				});
+				self.lifecycle_events += 1;
 			}
 		}
 
@@ -457,17 +475,13 @@ impl GamepadQueueState {
 	fn push_event(&mut self, event: InputEvent, feedback: mpsc::Sender<FeedbackCommand>) {
 		match event {
 			InputEvent::ControllerIdentity(identity) => {
-				let affected_mask = if (identity.index as usize) < MAX_GAMEPAD_SLOTS {
-					let idx = identity.index as usize;
-					self.latest_identity[idx] = Some(identity);
-					1u16 << idx
-				} else {
-					0
-				};
+				if (identity.index as usize) < MAX_GAMEPAD_SLOTS {
+					self.latest_identity[identity.index as usize] = Some(identity);
+				}
 				self.push_lifecycle(
 					GamepadQueueEvent::Input(InputEvent::ControllerIdentity(identity)),
 					feedback,
-					affected_mask,
+					0,
 					0,
 				);
 			},
@@ -2646,6 +2660,161 @@ mod tests {
 		assert!(
 			!pad.touch[0].active,
 			"touch UP transition must be preserved so contact 0 ends inactive"
+		);
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_lifecycle_resync_replays_identity_without_resetting_prepared_pad() {
+		let ds4_identity = super::ControllerIdentity {
+			index: 0,
+			vendor: 0x054C,
+			product: 0x09CC,
+		};
+
+		// Test both overflow boundaries:
+		// - 31 slot-1 arrivals: ControllerIdentity(0) is event 33 and overflows before GamepadInfo(0).
+		// - 30 slot-1 arrivals: ControllerIdentity(0) is event 32 and GamepadInfo(0) overflows at event 33.
+		for &(slot1_arrivals, expect_pad0_reset) in &[
+			(super::MAX_QUEUED_LIFECYCLE_EVENTS - 1, false),
+			(super::MAX_QUEUED_LIFECYCLE_EVENTS - 2, true),
+		] {
+			let queue = super::GamepadEventQueue::new();
+			let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+
+			// Pad 0 is prepared at launch (consumer holds it; queue has not seen slot 0 yet).
+			queue
+				.push(
+					InputEvent::GamepadUpdate(make_gamepad_update(1, 0x0003, 0, 0, 0, (10, 0), (0, 0))),
+					feedback_tx.clone(),
+				)
+				.unwrap();
+			for _ in 0..slot1_arrivals {
+				queue
+					.push(InputEvent::GamepadInfo(make_gamepad_info(1)), feedback_tx.clone())
+					.unwrap();
+			}
+			queue
+				.push(InputEvent::ControllerIdentity(ds4_identity), feedback_tx.clone())
+				.unwrap();
+			queue
+				.push(InputEvent::GamepadInfo(make_gamepad_info(0)), feedback_tx.clone())
+				.unwrap();
+
+			queue.close();
+
+			let mut pad0_prepared = true;
+			let mut pad0_identity: Option<super::ControllerIdentity> = None;
+			let mut observed_identity_on_arrival: Option<Option<super::ControllerIdentity>> = None;
+			let mut pad0_prepared_at_arrival: Option<bool> = None;
+			let mut resync_masks = Vec::new();
+
+			while let Some((event, _)) = queue.pop().await {
+				match event {
+					super::GamepadQueueEvent::Resync { reset_mask } => {
+						resync_masks.push(reset_mask);
+						if reset_mask & 0x0001 != 0 {
+							pad0_prepared = false;
+						}
+					},
+					super::GamepadQueueEvent::Input(InputEvent::ControllerIdentity(identity))
+						if identity.index == 0 =>
+					{
+						pad0_identity = Some(identity);
+					},
+					super::GamepadQueueEvent::Input(InputEvent::GamepadInfo(info)) if info.index == 0 => {
+						observed_identity_on_arrival = Some(pad0_identity);
+						pad0_prepared_at_arrival = Some(pad0_prepared);
+					},
+					super::GamepadQueueEvent::Input(InputEvent::GamepadUpdate(update))
+						if update.active_gamepad_mask & 0x0001 == 0 =>
+					{
+						pad0_prepared = false;
+					},
+					_ => {},
+				}
+			}
+
+			let expected_mask = if expect_pad0_reset { 0x0003 } else { 0x0002 };
+			assert_eq!(
+				resync_masks,
+				vec![expected_mask],
+				"slot1_arrivals={slot1_arrivals}: unexpected reset_mask"
+			);
+			assert_eq!(
+				observed_identity_on_arrival,
+				Some(Some(ds4_identity)),
+				"slot1_arrivals={slot1_arrivals}: DualShock 4 identity must be replayed before GamepadInfo(0)"
+			);
+			assert_eq!(
+				pad0_prepared_at_arrival,
+				Some(!expect_pad0_reset),
+				"slot1_arrivals={slot1_arrivals}: prepared pad 0 must not be reset solely for ControllerIdentity"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_repeated_lifecycle_overflow_retains_identity_without_resetting_slot() {
+		let ds4_identity = super::ControllerIdentity {
+			index: 0,
+			vendor: 0x054C,
+			product: 0x09CC,
+		};
+		let queue = super::GamepadEventQueue::new();
+		let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+
+		// First overflow happens on ControllerIdentity(0).
+		queue
+			.push(
+				InputEvent::GamepadUpdate(make_gamepad_update(1, 0x0003, 0, 0, 0, (10, 0), (0, 0))),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+		for _ in 0..(super::MAX_QUEUED_LIFECYCLE_EVENTS - 1) {
+			queue
+				.push(InputEvent::GamepadInfo(make_gamepad_info(1)), feedback_tx.clone())
+				.unwrap();
+		}
+		queue
+			.push(InputEvent::ControllerIdentity(ds4_identity), feedback_tx.clone())
+			.unwrap();
+
+		// Trigger a second overflow on slot 1 before GamepadInfo(0) arrives.
+		for _ in 0..super::MAX_QUEUED_LIFECYCLE_EVENTS {
+			queue
+				.push(InputEvent::GamepadInfo(make_gamepad_info(1)), feedback_tx.clone())
+				.unwrap();
+		}
+		queue
+			.push(InputEvent::GamepadInfo(make_gamepad_info(0)), feedback_tx.clone())
+			.unwrap();
+
+		queue.close();
+
+		let mut events = Vec::new();
+		while let Some((event, _)) = queue.pop().await {
+			events.push(event);
+		}
+
+		assert!(matches!(
+			events[0],
+			super::GamepadQueueEvent::Resync { reset_mask: 0x0002 }
+		));
+		let identity_pos = events
+			.iter()
+			.position(
+				|e| matches!(e, super::GamepadQueueEvent::Input(InputEvent::ControllerIdentity(id)) if *id == ds4_identity),
+			)
+			.expect("ControllerIdentity(0) must survive repeated lifecycle overflow");
+		let info0_pos = events
+			.iter()
+			.position(
+				|e| matches!(e, super::GamepadQueueEvent::Input(InputEvent::GamepadInfo(info)) if info.index == 0),
+			)
+			.expect("GamepadInfo(0) must be present");
+		assert!(
+			identity_pos < info0_pos,
+			"ControllerIdentity(0) must be replayed before GamepadInfo(0)"
 		);
 	}
 }
