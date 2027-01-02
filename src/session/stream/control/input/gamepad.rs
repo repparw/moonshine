@@ -787,6 +787,40 @@ impl PendingFeedback {
 		}
 		None
 	}
+
+	fn enqueue_terminal_stops(&mut self) -> bool {
+		let mut rumble_slots: Vec<u16> = self.slot_active_rumble.iter().copied().collect();
+		rumble_slots.sort_unstable();
+		for slot in rumble_slots {
+			let generation = self.slot_generations.get(&slot).copied().unwrap_or(0);
+			self.push(
+				slot,
+				generation,
+				FeedbackCommand::Rumble(RumbleCommand {
+					id: slot,
+					low_frequency: 0,
+					high_frequency: 0,
+				}),
+			);
+		}
+
+		let mut trigger_slots: Vec<u16> = self.slot_active_trigger_rumble.iter().copied().collect();
+		trigger_slots.sort_unstable();
+		for slot in trigger_slots {
+			let generation = self.slot_generations.get(&slot).copied().unwrap_or(0);
+			self.push(
+				slot,
+				generation,
+				FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+					id: slot,
+					left: 0,
+					right: 0,
+				}),
+			);
+		}
+
+		!self.queue.is_empty()
+	}
 }
 
 struct FeedbackChannelState {
@@ -940,10 +974,15 @@ async fn run_feedback_flush_loop(shared: Arc<FeedbackChannelState>) {
 			let mut state = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 			if state.queue.is_empty() {
 				if state.active_handles == 0 {
-					state.exited = true;
-					return;
+					if state.enqueue_terminal_stops() {
+						true
+					} else {
+						state.exited = true;
+						return;
+					}
+				} else {
+					false
 				}
-				false
 			} else {
 				true
 			}
@@ -959,6 +998,9 @@ async fn run_feedback_flush_loop(shared: Arc<FeedbackChannelState>) {
 					continue;
 				}
 				if state.active_handles == 0 {
+					if state.enqueue_terminal_stops() {
+						continue;
+					}
 					state.exited = true;
 					return;
 				}
@@ -1807,8 +1849,8 @@ mod tests {
 		);
 		assert_eq!(
 			other_pad_rumbles,
-			vec![(12_000, 12_000)],
-			"replacing pad 1 must not discard pending feedback for other slots on the same client"
+			vec![(12_000, 12_000), (0, 0)],
+			"replacing pad 1 must not discard pending feedback for other slots, and dropping the last dispatcher must send its terminal stop"
 		);
 	}
 
@@ -1878,5 +1920,217 @@ mod tests {
 			],
 			"both DualSense motion axes must still arrive for the replacement pad"
 		);
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn dropping_last_dispatcher_sends_terminal_zeros_before_discarding_channel_state() {
+		const PRODUCTION_FEEDBACK_CAPACITY: usize = 64;
+		let (feedback_tx, mut feedback_rx) = mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+		let pad_id = 1u16;
+
+		// Send nonzero rumble and trigger rumble while keeping the client sender alive,
+		// then drop the last dispatcher and wait for its flush task to exit.
+		let dispatcher = FeedbackDispatcher::new(feedback_tx.clone(), pad_id);
+		let weak_state = Arc::downgrade(&dispatcher.shared);
+		dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 45_000,
+			high_frequency: 30_000,
+		}));
+		dispatcher.send(FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+			id: pad_id,
+			left: 20_000,
+			right: 15_000,
+		}));
+		drop(dispatcher);
+
+		tokio::time::timeout(std::time::Duration::from_secs(1), async {
+			while weak_state.strong_count() > 0 {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("flush task should exit after sending terminal zeros");
+
+		// A new dispatcher on the same slot starts fresh and does not duplicate zeros.
+		let fresh = FeedbackDispatcher::new(feedback_tx.clone(), pad_id);
+		let fresh_weak = Arc::downgrade(&fresh.shared);
+		drop(fresh);
+		tokio::time::timeout(std::time::Duration::from_secs(1), async {
+			while fresh_weak.strong_count() > 0 {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("fresh dispatcher flush task should exit cleanly");
+
+		drop(feedback_tx);
+
+		let mut rumbles = Vec::new();
+		let mut trigger_rumbles = Vec::new();
+		while let Some(command) = feedback_rx.recv().await {
+			match command {
+				FeedbackCommand::Rumble(cmd) if cmd.id == pad_id => {
+					rumbles.push((cmd.low_frequency, cmd.high_frequency));
+				},
+				FeedbackCommand::RumbleTriggers(cmd) if cmd.id == pad_id => {
+					trigger_rumbles.push((cmd.left, cmd.right));
+				},
+				_ => {},
+			}
+		}
+
+		assert_eq!(
+			rumbles,
+			vec![(45_000, 30_000), (0, 0)],
+			"terminal rumble zero must be sent before discarding the last channel state"
+		);
+		assert_eq!(
+			trigger_rumbles,
+			vec![(20_000, 15_000), (0, 0)],
+			"terminal trigger rumble zero must be sent before discarding the last channel state"
+		);
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn still_live_peer_keeps_rumble_and_explicit_stop_is_not_duplicated() {
+		const PRODUCTION_FEEDBACK_CAPACITY: usize = 64;
+		let (feedback_tx, mut feedback_rx) = mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+
+		// 1. A still-live peer keeps its rumble when another dispatcher on the same channel drops.
+		let pad1 = FeedbackDispatcher::new(feedback_tx.clone(), 1);
+		let peer = FeedbackDispatcher::new(feedback_tx.clone(), 2);
+		let weak_state = Arc::downgrade(&peer.shared);
+		pad1.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: 1,
+			low_frequency: 45_000,
+			high_frequency: 45_000,
+		}));
+		peer.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: 2,
+			low_frequency: 12_000,
+			high_frequency: 12_000,
+		}));
+		drop(pad1);
+
+		for _ in 0..5 {
+			tokio::task::yield_now().await;
+		}
+		assert!(
+			weak_state.strong_count() > 0,
+			"channel state must stay alive while peer dispatcher is live"
+		);
+
+		let mut peer_rumbles_while_live = Vec::new();
+		while let Ok(command) = feedback_rx.try_recv() {
+			if let FeedbackCommand::Rumble(cmd) = command
+				&& cmd.id == 2
+			{
+				peer_rumbles_while_live.push((cmd.low_frequency, cmd.high_frequency));
+			}
+		}
+		assert_eq!(
+			peer_rumbles_while_live,
+			vec![(12_000, 12_000)],
+			"still-live peer must keep its rumble without receiving a terminal zero"
+		);
+
+		// Dropping the last dispatcher sends terminal zeros and exits.
+		drop(peer);
+		tokio::time::timeout(std::time::Duration::from_secs(1), async {
+			while weak_state.strong_count() > 0 {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("flush task should exit after last peer drops");
+
+		let mut peer_rumbles_after_drop = Vec::new();
+		while let Ok(command) = feedback_rx.try_recv() {
+			if let FeedbackCommand::Rumble(cmd) = command
+				&& cmd.id == 2
+			{
+				peer_rumbles_after_drop.push((cmd.low_frequency, cmd.high_frequency));
+			}
+		}
+		assert_eq!(
+			peer_rumbles_after_drop,
+			vec![(0, 0)],
+			"peer must receive its terminal zero once the last dispatcher drops"
+		);
+
+		// 2. An explicit stop (both fast-path and queued under saturation) is not duplicated on drop.
+		for saturated in [false, true] {
+			let (tx, mut rx) = mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+			let dispatcher = FeedbackDispatcher::new(tx.clone(), 1);
+			let weak = Arc::downgrade(&dispatcher.shared);
+			dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+				id: 1,
+				low_frequency: 45_000,
+				high_frequency: 45_000,
+			}));
+			dispatcher.send(FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+				id: 1,
+				left: 20_000,
+				right: 20_000,
+			}));
+			if saturated {
+				for i in 0..(PRODUCTION_FEEDBACK_CAPACITY - 2) {
+					tx.try_send(FeedbackCommand::Extension {
+						kind: STEAM_HAPTIC_MESSAGE,
+						body: vec![i as u8],
+					})
+					.unwrap();
+				}
+			}
+			dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+				id: 1,
+				low_frequency: 0,
+				high_frequency: 0,
+			}));
+			dispatcher.send(FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+				id: 1,
+				left: 0,
+				right: 0,
+			}));
+			drop(dispatcher);
+			drop(tx);
+
+			let mut rumbles = Vec::new();
+			let mut trigger_rumbles = Vec::new();
+			while let Some(command) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+				.await
+				.expect("explicit stop drain should not stall")
+			{
+				match command {
+					FeedbackCommand::Rumble(cmd) if cmd.id == 1 => {
+						rumbles.push((cmd.low_frequency, cmd.high_frequency));
+					},
+					FeedbackCommand::RumbleTriggers(cmd) if cmd.id == 1 => {
+						trigger_rumbles.push((cmd.left, cmd.right));
+					},
+					_ => {},
+				}
+			}
+
+			tokio::time::timeout(std::time::Duration::from_secs(1), async {
+				while weak.strong_count() > 0 {
+					tokio::task::yield_now().await;
+				}
+			})
+			.await
+			.expect("flush task should exit cleanly");
+
+			assert_eq!(
+				rumbles,
+				vec![(45_000, 45_000), (0, 0)],
+				"saturated={saturated}: explicit rumble stop must not be duplicated"
+			);
+			assert_eq!(
+				trigger_rumbles,
+				vec![(20_000, 20_000), (0, 0)],
+				"saturated={saturated}: explicit trigger rumble stop must not be duplicated"
+			);
+		}
 	}
 }
