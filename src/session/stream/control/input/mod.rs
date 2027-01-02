@@ -1,5 +1,6 @@
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
@@ -11,6 +12,7 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 
 use self::gamepad::ControllerIdentity;
+use self::gamepad::FeedbackDispatcher;
 use self::gamepad::Gamepad;
 use self::gamepad::GamepadConfig;
 use self::pad_sound::{PadSoundConfig, PadSoundMessage};
@@ -171,9 +173,483 @@ impl InputEvent {
 	}
 }
 
+const MAX_GAMEPAD_SLOTS: usize = 16;
+const MAX_QUEUED_UPDATES_PER_SLOT: usize = 32;
+const MAX_QUEUED_LIFECYCLE_EVENTS: usize = 32;
+const MAX_QUEUED_AUX_EVENTS: usize = 64;
+
+#[derive(Debug)]
+enum GamepadQueueEvent {
+	Input(InputEvent),
+	Resync { reset_mask: u16 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueEntryKind {
+	Update { slot: usize },
+	Lifecycle { affected_mask: u16 },
+	Aux,
+}
+
+struct QueueEntry {
+	event: GamepadQueueEvent,
+	feedback: mpsc::Sender<FeedbackCommand>,
+	kind: QueueEntryKind,
+}
+
+fn trigger_transition_state(value: u8) -> (bool, bool) {
+	(value > 0, value == u8::MAX)
+}
+
+fn can_coalesce_update(prev: &GamepadUpdate, next: &GamepadUpdate) -> bool {
+	prev.button_flags() == next.button_flags()
+		&& prev.active_gamepad_mask == next.active_gamepad_mask
+		&& trigger_transition_state(prev.left_trigger()) == trigger_transition_state(next.left_trigger())
+		&& trigger_transition_state(prev.right_trigger()) == trigger_transition_state(next.right_trigger())
+}
+
+fn is_replaceable_aux_input(event: &InputEvent) -> bool {
+	matches!(
+		event,
+		InputEvent::GamepadMotion(_)
+			| InputEvent::GamepadBattery(_)
+			| InputEvent::PadSound(PadSoundMessage::Microphone { .. })
+	) || matches!(event, InputEvent::GamepadTouch(touch) if touch.is_replaceable())
+}
+
+fn is_replaceable_aux(event: &GamepadQueueEvent) -> bool {
+	matches!(event, GamepadQueueEvent::Input(input) if is_replaceable_aux_input(input))
+}
+
+struct GamepadQueueState {
+	entries: VecDeque<QueueEntry>,
+	slot_updates: [usize; MAX_GAMEPAD_SLOTS],
+	lifecycle_events: usize,
+	aux_events: usize,
+	connected_mask: u16,
+	reported_active_mask: u16,
+	latest_identity: [Option<ControllerIdentity>; MAX_GAMEPAD_SLOTS],
+	latest_info: [Option<GamepadInfo>; MAX_GAMEPAD_SLOTS],
+	latest_update: [Option<GamepadUpdate>; MAX_GAMEPAD_SLOTS],
+	touch_resync_mask: u16,
+	touch_resync_feedback: Option<mpsc::Sender<FeedbackCommand>>,
+	closed: bool,
+}
+
+impl GamepadQueueState {
+	fn new() -> Self {
+		Self {
+			entries: VecDeque::new(),
+			slot_updates: [0; MAX_GAMEPAD_SLOTS],
+			lifecycle_events: 0,
+			aux_events: 0,
+			connected_mask: 0,
+			reported_active_mask: 0,
+			latest_identity: [None; MAX_GAMEPAD_SLOTS],
+			latest_info: [const { None }; MAX_GAMEPAD_SLOTS],
+			latest_update: [const { None }; MAX_GAMEPAD_SLOTS],
+			touch_resync_mask: 0,
+			touch_resync_feedback: None,
+			closed: false,
+		}
+	}
+
+	fn pop_front(&mut self) -> Option<QueueEntry> {
+		if self.touch_resync_mask != 0 {
+			let slot = self.touch_resync_mask.trailing_zeros() as u8;
+			self.touch_resync_mask &= !(1u16 << slot);
+			let feedback = if self.touch_resync_mask == 0 {
+				self.touch_resync_feedback.take()
+			} else {
+				self.touch_resync_feedback.clone()
+			};
+			if let Some(feedback) = feedback {
+				return Some(QueueEntry {
+					event: GamepadQueueEvent::Input(InputEvent::GamepadTouch(GamepadTouch::cancel_all(slot))),
+					feedback,
+					kind: QueueEntryKind::Aux,
+				});
+			}
+		}
+
+		let entry = self.entries.pop_front()?;
+		match entry.kind {
+			QueueEntryKind::Update { slot } => {
+				self.slot_updates[slot] = self.slot_updates[slot].saturating_sub(1);
+			},
+			QueueEntryKind::Lifecycle { .. } => {
+				self.lifecycle_events = self.lifecycle_events.saturating_sub(1);
+			},
+			QueueEntryKind::Aux => {
+				self.aux_events = self.aux_events.saturating_sub(1);
+			},
+		}
+		Some(entry)
+	}
+
+	fn push_aux(&mut self, event: InputEvent, feedback: mpsc::Sender<FeedbackCommand>) {
+		if self.aux_events >= MAX_QUEUED_AUX_EVENTS {
+			if let Some(pos) = self
+				.entries
+				.iter()
+				.position(|e| e.kind == QueueEntryKind::Aux && is_replaceable_aux(&e.event))
+			{
+				self.entries.remove(pos);
+				self.aux_events = self.aux_events.saturating_sub(1);
+			} else if is_replaceable_aux_input(&event) {
+				// All queued aux slots hold non-replaceable events (such as touch transitions);
+				// drop the incoming replaceable sample rather than evicting touch state.
+				return;
+			} else {
+				let evict_pos = self
+					.entries
+					.iter()
+					.position(|e| {
+						e.kind == QueueEntryKind::Aux
+							&& !matches!(e.event, GamepadQueueEvent::Input(InputEvent::GamepadTouch(_)))
+					})
+					.or_else(|| self.entries.iter().position(|e| e.kind == QueueEntryKind::Aux));
+
+				if let Some(pos) = evict_pos {
+					let removed = self.entries.remove(pos);
+					self.aux_events = self.aux_events.saturating_sub(1);
+					if let Some(QueueEntry {
+						event: GamepadQueueEvent::Input(InputEvent::GamepadTouch(touch)),
+						..
+					}) = removed
+						&& !touch.is_replaceable()
+						&& (touch.index as usize) < MAX_GAMEPAD_SLOTS
+					{
+						self.touch_resync_mask |= 1u16 << touch.index;
+						self.touch_resync_feedback = Some(feedback.clone());
+					}
+				}
+			}
+		}
+		self.entries.push_back(QueueEntry {
+			event: GamepadQueueEvent::Input(event),
+			feedback,
+			kind: QueueEntryKind::Aux,
+		});
+		self.aux_events += 1;
+	}
+
+	fn push_lifecycle(
+		&mut self,
+		event: GamepadQueueEvent,
+		feedback: mpsc::Sender<FeedbackCommand>,
+		affected_mask: u16,
+		incoming_dirty_mask: u16,
+	) {
+		if self.lifecycle_events < MAX_QUEUED_LIFECYCLE_EVENTS {
+			self.entries.push_back(QueueEntry {
+				event,
+				feedback,
+				kind: QueueEntryKind::Lifecycle { affected_mask },
+			});
+			self.lifecycle_events += 1;
+		} else {
+			self.resync_lifecycle(event, feedback, affected_mask, incoming_dirty_mask);
+		}
+	}
+
+	fn resync_lifecycle(
+		&mut self,
+		overflowing_event: GamepadQueueEvent,
+		feedback: mpsc::Sender<FeedbackCommand>,
+		incoming_affected_mask: u16,
+		incoming_dirty_mask: u16,
+	) {
+		let mut reset_mask = incoming_affected_mask;
+		let mut identity_mask = match &overflowing_event {
+			GamepadQueueEvent::Input(InputEvent::ControllerIdentity(identity))
+				if (identity.index as usize) < MAX_GAMEPAD_SLOTS =>
+			{
+				1u16 << identity.index
+			},
+			_ => 0,
+		};
+		let mut dirty_update_mask = incoming_dirty_mask;
+		let mut dropped_touch_mask = 0u16;
+		for entry in &self.entries {
+			match entry.kind {
+				QueueEntryKind::Lifecycle { affected_mask } => {
+					reset_mask |= affected_mask;
+					match &entry.event {
+						GamepadQueueEvent::Input(InputEvent::ControllerIdentity(identity))
+							if (identity.index as usize) < MAX_GAMEPAD_SLOTS =>
+						{
+							identity_mask |= 1u16 << identity.index;
+						},
+						GamepadQueueEvent::Input(InputEvent::GamepadUpdate(update))
+							if (update.index as usize) < MAX_GAMEPAD_SLOTS =>
+						{
+							dirty_update_mask |= 1 << update.index;
+						},
+						_ => {},
+					}
+				},
+				QueueEntryKind::Update { slot } => {
+					dirty_update_mask |= 1 << slot;
+				},
+				QueueEntryKind::Aux => {
+					if let GamepadQueueEvent::Input(InputEvent::GamepadTouch(touch)) = &entry.event
+						&& !touch.is_replaceable()
+						&& (touch.index as usize) < MAX_GAMEPAD_SLOTS
+					{
+						dropped_touch_mask |= 1u16 << touch.index;
+					}
+				},
+			}
+		}
+
+		tracing::warn!(
+			dropped_entries = self.entries.len(),
+			reset_mask = format_args!("{reset_mask:#06x}"),
+			identity_mask = format_args!("{identity_mask:#06x}"),
+			connected_mask = format_args!("{:#06x}", self.connected_mask),
+			"Gamepad lifecycle queue overflowed; collapsing backlog with resync."
+		);
+
+		self.entries.clear();
+		self.slot_updates = [0; MAX_GAMEPAD_SLOTS];
+		self.lifecycle_events = 0;
+		self.aux_events = 0;
+		self.touch_resync_mask &= !reset_mask;
+		let unaffected_touch_mask = dropped_touch_mask & !reset_mask;
+		if unaffected_touch_mask != 0 {
+			self.touch_resync_mask |= unaffected_touch_mask;
+			self.touch_resync_feedback = Some(feedback.clone());
+		} else if self.touch_resync_mask == 0 {
+			self.touch_resync_feedback = None;
+		}
+
+		self.entries.push_back(QueueEntry {
+			event: GamepadQueueEvent::Resync { reset_mask },
+			feedback: feedback.clone(),
+			kind: QueueEntryKind::Lifecycle {
+				affected_mask: reset_mask,
+			},
+		});
+		self.lifecycle_events += 1;
+
+		for slot in 0..MAX_GAMEPAD_SLOTS {
+			let bit = 1u16 << slot;
+			let replay_info = (reset_mask & bit) != 0 && (self.connected_mask & bit) != 0;
+			let replay_identity = (identity_mask & bit) != 0 || replay_info;
+			if replay_identity && let Some(identity) = self.latest_identity[slot] {
+				self.entries.push_back(QueueEntry {
+					event: GamepadQueueEvent::Input(InputEvent::ControllerIdentity(identity)),
+					feedback: feedback.clone(),
+					kind: QueueEntryKind::Lifecycle { affected_mask: 0 },
+				});
+				self.lifecycle_events += 1;
+			}
+			if replay_info && let Some(info) = self.latest_info[slot].clone() {
+				self.entries.push_back(QueueEntry {
+					event: GamepadQueueEvent::Input(InputEvent::GamepadInfo(info)),
+					feedback: feedback.clone(),
+					kind: QueueEntryKind::Lifecycle { affected_mask: bit },
+				});
+				self.lifecycle_events += 1;
+			}
+		}
+
+		for slot in 0..MAX_GAMEPAD_SLOTS {
+			let bit = 1u16 << slot;
+			if (self.connected_mask & bit) != 0
+				&& ((dirty_update_mask | reset_mask) & bit) != 0
+				&& let Some(mut update) = self.latest_update[slot].clone()
+			{
+				update.active_gamepad_mask = self.reported_active_mask;
+				self.entries.push_back(QueueEntry {
+					event: GamepadQueueEvent::Input(InputEvent::GamepadUpdate(update)),
+					feedback: feedback.clone(),
+					kind: QueueEntryKind::Update { slot },
+				});
+				self.slot_updates[slot] += 1;
+			}
+		}
+	}
+
+	fn push_event(&mut self, event: InputEvent, feedback: mpsc::Sender<FeedbackCommand>) {
+		match event {
+			InputEvent::ControllerIdentity(identity) => {
+				if (identity.index as usize) < MAX_GAMEPAD_SLOTS {
+					self.latest_identity[identity.index as usize] = Some(identity);
+				}
+				self.push_lifecycle(
+					GamepadQueueEvent::Input(InputEvent::ControllerIdentity(identity)),
+					feedback,
+					0,
+					0,
+				);
+			},
+			InputEvent::GamepadInfo(info) => {
+				let affected_mask = if (info.index as usize) < MAX_GAMEPAD_SLOTS {
+					let idx = info.index as usize;
+					self.connected_mask |= 1 << idx;
+					self.reported_active_mask |= 1 << idx;
+					self.latest_info[idx] = Some(info.clone());
+					1u16 << idx
+				} else {
+					0
+				};
+				self.push_lifecycle(
+					GamepadQueueEvent::Input(InputEvent::GamepadInfo(info)),
+					feedback,
+					affected_mask,
+					0,
+				);
+			},
+			InputEvent::GamepadEnableHaptics => {
+				self.push_lifecycle(
+					GamepadQueueEvent::Input(InputEvent::GamepadEnableHaptics),
+					feedback,
+					0,
+					0,
+				);
+			},
+			InputEvent::GamepadUpdate(update) => {
+				let idx = update.index as usize;
+				if idx >= MAX_GAMEPAD_SLOTS {
+					self.push_aux(InputEvent::GamepadUpdate(update), feedback);
+					return;
+				}
+
+				let mut affected_mask = 0u16;
+				let active_for_slot = (update.active_gamepad_mask & (1 << idx)) != 0;
+				if active_for_slot && (self.connected_mask & (1 << idx)) == 0 {
+					self.connected_mask |= 1 << idx;
+					self.latest_info[idx].get_or_insert_with(|| GamepadInfo::default_for_index(idx as u8));
+					affected_mask |= 1 << idx;
+				}
+
+				let disconnected_mask = (self.connected_mask | self.reported_active_mask) & !update.active_gamepad_mask;
+				if disconnected_mask != 0 {
+					for i in 0..MAX_GAMEPAD_SLOTS {
+						if disconnected_mask & (1 << i) != 0 {
+							self.connected_mask &= !(1 << i);
+							self.latest_info[i] = None;
+							self.latest_update[i] = None;
+						}
+					}
+					affected_mask |= disconnected_mask;
+				}
+				self.reported_active_mask = update.active_gamepad_mask;
+
+				let incoming_dirty_mask = if active_for_slot {
+					self.latest_update[idx] = Some(update.clone());
+					1u16 << idx
+				} else {
+					self.latest_update[idx] = None;
+					0
+				};
+
+				if affected_mask != 0 {
+					self.push_lifecycle(
+						GamepadQueueEvent::Input(InputEvent::GamepadUpdate(update)),
+						feedback,
+						affected_mask,
+						incoming_dirty_mask,
+					);
+					return;
+				}
+
+				for entry in self.entries.iter_mut().rev() {
+					match entry.kind {
+						QueueEntryKind::Lifecycle { .. } => break,
+						QueueEntryKind::Update { slot } if slot == idx => {
+							if let GamepadQueueEvent::Input(InputEvent::GamepadUpdate(prev)) = &mut entry.event
+								&& can_coalesce_update(prev, &update)
+							{
+								*prev = update;
+								entry.feedback = feedback;
+								return;
+							}
+							break;
+						},
+						_ => {},
+					}
+				}
+
+				if self.slot_updates[idx] >= MAX_QUEUED_UPDATES_PER_SLOT
+					&& let Some(pos) = self
+						.entries
+						.iter()
+						.position(|e| e.kind == QueueEntryKind::Update { slot: idx })
+				{
+					self.entries.remove(pos);
+					self.slot_updates[idx] = self.slot_updates[idx].saturating_sub(1);
+				}
+
+				self.entries.push_back(QueueEntry {
+					event: GamepadQueueEvent::Input(InputEvent::GamepadUpdate(update)),
+					feedback,
+					kind: QueueEntryKind::Update { slot: idx },
+				});
+				self.slot_updates[idx] += 1;
+			},
+			aux_event => {
+				self.push_aux(aux_event, feedback);
+			},
+		}
+	}
+}
+
+struct GamepadEventQueue {
+	state: StdMutex<GamepadQueueState>,
+	notify: Notify,
+}
+
+impl GamepadEventQueue {
+	fn new() -> Self {
+		Self {
+			state: StdMutex::new(GamepadQueueState::new()),
+			notify: Notify::new(),
+		}
+	}
+
+	fn push(&self, event: InputEvent, feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
+		let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		if state.closed {
+			return Err(());
+		}
+		state.push_event(event, feedback);
+		drop(state);
+		self.notify.notify_one();
+		Ok(())
+	}
+
+	async fn pop(&self) -> Option<(GamepadQueueEvent, mpsc::Sender<FeedbackCommand>)> {
+		loop {
+			let notified = self.notify.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+			{
+				let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+				if let Some(entry) = state.pop_front() {
+					return Some((entry.event, entry.feedback));
+				}
+				if state.closed {
+					return None;
+				}
+			}
+			notified.await;
+		}
+	}
+
+	fn close(&self) {
+		let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		state.closed = true;
+		drop(state);
+		self.notify.notify_waiters();
+	}
+}
+
 pub(crate) struct InputHandler {
 	compositor: CompositorInput,
-	gamepad_tx: mpsc::Sender<(InputEvent, mpsc::Sender<FeedbackCommand>)>,
+	gamepad_queue: Arc<GamepadEventQueue>,
 	/// The inputs the session's device may send ([`Permissions`] bits).
 	permissions: Arc<AtomicU32>,
 	gamepad_config: GamepadConfig,
@@ -185,6 +661,12 @@ pub(crate) struct InputHandler {
 	/// The keys a guest holds, which go when it leaves.
 	keys_down: std::sync::Mutex<Vec<u32>>,
 	trouble: Arc<Trouble>,
+}
+
+impl Drop for InputHandler {
+	fn drop(&mut self) {
+		self.gamepad_queue.close();
+	}
 }
 
 /// What goes wrong with a client's input, for the Stream Doctor.
@@ -269,7 +751,8 @@ impl InputHandler {
 		pointer: PointerShare,
 		prepared: Vec<crate::extensions::PreparedController>,
 	) -> Result<Self, ()> {
-		let (gamepad_tx, gamepad_rx) = mpsc::channel(10);
+		let gamepad_queue = Arc::new(GamepadEventQueue::new());
+		let worker_queue = gamepad_queue.clone();
 		let pad_base = client.pad_base();
 		let (thread_config, thread_tag) = (gamepad_config.clone(), device_tag.clone());
 		let trouble = Arc::new(Trouble::default());
@@ -286,7 +769,7 @@ impl InputHandler {
 				local
 					.run_until(async move {
 						run_gamepad_handler(
-							gamepad_rx,
+							worker_queue,
 							stop_session_manager,
 							thread_config,
 							thread_tag,
@@ -302,7 +785,7 @@ impl InputHandler {
 
 		Ok(Self {
 			compositor,
-			gamepad_tx,
+			gamepad_queue,
 			permissions,
 			gamepad_config,
 			device_tag,
@@ -438,7 +921,7 @@ impl InputHandler {
 		}
 	}
 
-	async fn handle_input(&self, event: InputEvent, feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
+	fn handle_input(&self, event: InputEvent, feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
 		let needed = event.permission();
 		let mut allowed = self.permissions.load(Ordering::Relaxed);
 		if matches!(self.client, Client::Guest { .. }) {
@@ -591,21 +1074,11 @@ impl InputHandler {
 				tracing::trace!("Typing clipboard text.");
 				self.compositor.send(SeatEvent::Text(text));
 			},
-			// Gamepad events: forward to gamepad handler thread. A guest's wait for no one: its
-			// events are dropped while its handler is busy (making a pad takes a moment), so the
-			// control stream, which the owner's messages share, never waits for it.
-			gamepad_event => match self.client {
-				Client::Owner => {
-					self.gamepad_tx
-						.send((gamepad_event, feedback))
-						.await
-						.map_err(|e| tracing::warn!("Failed to send gamepad event: {e}"))?;
-				},
-				Client::Guest { id, .. } => {
-					if let Err(e) = self.gamepad_tx.try_send((gamepad_event, feedback)) {
-						tracing::debug!("Dropping a gamepad event of guest {id}: {e}");
-					}
-				},
+			// Gamepad events: forward to gamepad handler thread without blocking.
+			gamepad_event => {
+				self.gamepad_queue
+					.push(gamepad_event, feedback)
+					.map_err(|()| tracing::warn!("Failed to enqueue gamepad event: queue closed"))?;
 			},
 		}
 		Ok(())
@@ -632,18 +1105,18 @@ impl InputHandler {
 	}
 
 	/// Handle a client's message about the sound of its pads.
-	pub async fn handle_pad_sound(&self, kind: u16, body: &[u8], feedback: mpsc::Sender<FeedbackCommand>) {
+	pub fn handle_pad_sound(&self, kind: u16, body: &[u8], feedback: mpsc::Sender<FeedbackCommand>) {
 		match PadSoundMessage::parse(kind, body) {
 			Some(message) => {
-				let _ = self.handle_input(InputEvent::PadSound(message), feedback).await;
+				let _ = self.handle_input(InputEvent::PadSound(message), feedback);
 			},
 			None => tracing::debug!("Dropping a malformed message about a pad's sound ({kind:#06x})."),
 		}
 	}
 
-	pub async fn handle_raw_input(&self, event: &[u8], feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
+	pub fn handle_raw_input(&self, event: &[u8], feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
 		let event = InputEvent::from_bytes(event)?;
-		self.handle_input(event, feedback).await
+		self.handle_input(event, feedback)
 	}
 }
 
@@ -654,10 +1127,6 @@ struct GamepadSlot {
 
 	/// Hold-to-Home button remap state machine.
 	remap: HoldToHome,
-
-	/// Channel to send feedback commands (rumble, LED, trigger effects, motion)
-	/// back to the client.
-	feedback_tx: mpsc::Sender<FeedbackCommand>,
 
 	/// Gamepad index assigned by the client (0-15).
 	index: u8,
@@ -684,7 +1153,7 @@ struct PreparedPad {
 	/// The pad's kind; an arrival that asks for another kind gets a new pad.
 	profile: virtual_pad::ProfileKind,
 	/// Where the pad's feedback goes once the controller arrives.
-	client: watch::Sender<Option<mpsc::Sender<FeedbackCommand>>>,
+	client: watch::Sender<Option<FeedbackDispatcher>>,
 }
 
 impl PreparedPad {
@@ -693,7 +1162,7 @@ impl PreparedPad {
 	/// client is there.
 	fn relay(profile: virtual_pad::ProfileKind) -> (Self, mpsc::Sender<FeedbackCommand>) {
 		let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(64);
-		let (client, mut client_rx) = watch::channel::<Option<mpsc::Sender<FeedbackCommand>>>(None);
+		let (client, mut client_rx) = watch::channel::<Option<FeedbackDispatcher>>(None);
 		tokio::task::spawn_local(async move {
 			let mut waiting = Vec::new();
 			loop {
@@ -703,7 +1172,10 @@ impl PreparedPad {
 						let target = client_rx.borrow().clone();
 						match target {
 							Some(target) => {
-								let _ = target.send(command).await;
+								if target.is_retired() {
+									return;
+								}
+								target.send(command);
 							},
 							None => {
 								if matches!(command, FeedbackCommand::EnableMotionEvent(_)) {
@@ -717,19 +1189,28 @@ impl PreparedPad {
 							// The pad was given to its controller or dropped; pass on what is left.
 							let target = client_rx.borrow().clone();
 							if let Some(target) = target {
+								if target.is_retired() {
+									return;
+								}
 								for command in waiting.drain(..) {
-									let _ = target.send(command).await;
+									target.send(command);
 								}
 								while let Some(command) = feedback_rx.recv().await {
-									let _ = target.send(command).await;
+									if target.is_retired() {
+										return;
+									}
+									target.send(command);
 								}
 							}
 							return;
 						}
 						let target = client_rx.borrow_and_update().clone();
 						if let Some(target) = target {
+							if target.is_retired() {
+								return;
+							}
 							for command in waiting.drain(..) {
-								let _ = target.send(command).await;
+								target.send(command);
 							}
 						}
 					},
@@ -737,6 +1218,13 @@ impl PreparedPad {
 			}
 		});
 		(Self { profile, client }, feedback_tx)
+	}
+
+	/// Bind this prepared pad's relay to the client's feedback channel at the slot boundary,
+	/// so a subsequent direct replacement retires any still-queued relay feedback.
+	fn bind(self, feedback_tx: mpsc::Sender<FeedbackCommand>, slot: u16) {
+		let dispatcher = FeedbackDispatcher::new(feedback_tx, slot);
+		self.client.send_replace(Some(dispatcher));
 	}
 }
 
@@ -749,18 +1237,10 @@ impl GamepadSlot {
 		device_tag: &str,
 		pad_base: u8,
 	) -> Result<Self, ()> {
-		let gamepad = Gamepad::new(
-			info,
-			pad_base.wrapping_add(info.index),
-			feedback_tx.clone(),
-			device_tag,
-			config,
-		)
-		.await?;
+		let gamepad = Gamepad::new(info, pad_base.wrapping_add(info.index), feedback_tx, device_tag, config).await?;
 		Ok(Self {
 			gamepad,
 			remap: HoldToHome::new(config),
-			feedback_tx,
 			index: info.index,
 			timer_wake,
 			home_rumble_intensity: config.home_button.rumble_intensity,
@@ -777,7 +1257,7 @@ impl GamepadSlot {
 				index = self.index,
 				"The client's controller takes the pad prepared at launch."
 			);
-			prepared.client.send_replace(Some(feedback_tx.clone()));
+			prepared.bind(feedback_tx.clone(), u16::from(self.index));
 		}
 	}
 
@@ -835,18 +1315,12 @@ impl GamepadSlot {
 	}
 
 	fn send_rumble(&self, low_frequency: u16, high_frequency: u16) {
-		let _ = self.feedback_tx.try_send(FeedbackCommand::Rumble(
-			crate::session::stream::control::feedback::RumbleCommand {
-				id: self.index as u16,
-				low_frequency,
-				high_frequency,
-			},
-		));
+		self.gamepad.send_rumble(low_frequency, high_frequency);
 	}
 }
 
 async fn run_gamepad_handler(
-	mut command_rx: mpsc::Receiver<(InputEvent, mpsc::Sender<FeedbackCommand>)>,
+	gamepad_queue: Arc<GamepadEventQueue>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	gamepad_config: GamepadConfig,
 	device_tag: String,
@@ -857,7 +1331,7 @@ async fn run_gamepad_handler(
 	let _session_stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::InputHandlerStopped);
 	let _delay_stop = stop_session_manager.delay_shutdown_token();
 
-	let gamepads = Arc::new(Mutex::new([const { None }; 16]));
+	let gamepads = Arc::new(Mutex::new([const { None }; MAX_GAMEPAD_SLOTS]));
 	// The identity a client sent for each controller, for its next arrival.
 	let mut identities: [Option<ControllerIdentity>; 16] = [None; 16];
 	let timer_wake = Arc::new(Notify::new());
@@ -890,7 +1364,20 @@ async fn run_gamepad_handler(
 		}
 	}
 
-	while let Ok(Some((command, feedback_tx))) = stop_session_manager.wrap_cancel(command_rx.recv()).await {
+	while let Ok(Some((queue_event, feedback_tx))) = stop_session_manager.wrap_cancel(gamepad_queue.pop()).await {
+		let command = match queue_event {
+			GamepadQueueEvent::Resync { reset_mask } => {
+				let mut gamepads = gamepads.lock().await;
+				for (i, slot) in gamepads.iter_mut().enumerate() {
+					if reset_mask & (1 << i) != 0 && slot.is_some() {
+						tracing::debug!("Resetting gamepad {} after lifecycle resync.", i);
+						*slot = None;
+					}
+				}
+				continue;
+			},
+			GamepadQueueEvent::Input(event) => event,
+		};
 		match command {
 			InputEvent::ControllerIdentity(identity) => {
 				tracing::debug!("Controller identity: {identity:?}");
@@ -1321,5 +1808,1013 @@ mod tests {
 				SeatEvent::PenLeave
 			);
 		}
+	}
+
+	fn make_gamepad_info(index: u8) -> super::GamepadInfo {
+		let mut bytes = vec![index, 0x01];
+		bytes.extend_from_slice(&0u16.to_le_bytes());
+		bytes.extend_from_slice(&0u32.to_le_bytes());
+		super::GamepadInfo::from_bytes(&bytes).unwrap()
+	}
+
+	fn make_gamepad_update(
+		index: u16,
+		active_mask: u16,
+		buttons: u32,
+		left_trigger: u8,
+		right_trigger: u8,
+		left_stick: (i16, i16),
+		right_stick: (i16, i16),
+	) -> super::GamepadUpdate {
+		let mut bytes = [0u8; 26];
+		bytes[2..4].copy_from_slice(&index.to_le_bytes());
+		bytes[4..6].copy_from_slice(&active_mask.to_le_bytes());
+		bytes[8..10].copy_from_slice(&(buttons as u16).to_le_bytes());
+		bytes[10] = left_trigger;
+		bytes[11] = right_trigger;
+		bytes[12..14].copy_from_slice(&left_stick.0.to_le_bytes());
+		bytes[14..16].copy_from_slice(&left_stick.1.to_le_bytes());
+		bytes[16..18].copy_from_slice(&right_stick.0.to_le_bytes());
+		bytes[18..20].copy_from_slice(&right_stick.1.to_le_bytes());
+		bytes[22..24].copy_from_slice(&((buttons >> 16) as u16).to_le_bytes());
+		super::GamepadUpdate::from_bytes(&bytes).unwrap()
+	}
+
+	fn make_gamepad_motion(index: u8, x: f32) -> super::GamepadMotion {
+		let mut bytes = Vec::with_capacity(16);
+		bytes.push(index);
+		bytes.push(2); // Gyroscope
+		bytes.extend_from_slice(&0u16.to_le_bytes());
+		bytes.extend_from_slice(&x.to_le_bytes());
+		bytes.extend_from_slice(&0f32.to_le_bytes());
+		bytes.extend_from_slice(&0f32.to_le_bytes());
+		super::GamepadMotion::from_bytes(&bytes).unwrap()
+	}
+
+	fn make_gamepad_touch(index: u8, event_type: u8, pointer_id: u32, x: f32, y: f32) -> super::GamepadTouch {
+		let mut bytes = Vec::with_capacity(20);
+		bytes.push(index);
+		bytes.push(event_type);
+		bytes.push(0); // reserved
+		bytes.push(0); // touchpad
+		bytes.extend_from_slice(&pointer_id.to_le_bytes());
+		bytes.extend_from_slice(&x.to_le_bytes());
+		bytes.extend_from_slice(&y.to_le_bytes());
+		bytes.extend_from_slice(&1.0f32.to_le_bytes());
+		super::GamepadTouch::from_bytes(&bytes).unwrap()
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_coalesces_analog_burst_in_place() {
+		let queue = super::GamepadEventQueue::new();
+		let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+
+		queue
+			.push(InputEvent::GamepadInfo(make_gamepad_info(0)), feedback_tx.clone())
+			.unwrap();
+		assert!(matches!(
+			queue.pop().await,
+			Some((super::GamepadQueueEvent::Input(InputEvent::GamepadInfo(_)), _))
+		));
+
+		for i in 1..=500i16 {
+			let update = make_gamepad_update(0, 0x0001, 0, 0, 0, (i, -i), (i * 2, 0));
+			queue
+				.push(InputEvent::GamepadUpdate(update), feedback_tx.clone())
+				.unwrap();
+		}
+
+		{
+			let state = queue.state.lock().unwrap();
+			assert_eq!(state.entries.len(), 1);
+			assert_eq!(state.slot_updates[0], 1);
+		}
+
+		let Some((super::GamepadQueueEvent::Input(InputEvent::GamepadUpdate(update)), _)) = queue.pop().await else {
+			panic!("expected coalesced GamepadUpdate");
+		};
+		let mut pad = super::virtual_pad::PadState::default();
+		update.apply_to_pad_state(&mut pad);
+		assert_eq!(pad.left_stick, (500, -500));
+		assert_eq!(pad.right_stick, (1000, 0));
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_preserves_button_press_and_release_ordering_during_bursts() {
+		let queue = super::GamepadEventQueue::new();
+		let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+
+		queue
+			.push(InputEvent::GamepadInfo(make_gamepad_info(0)), feedback_tx.clone())
+			.unwrap();
+		let _ = queue.pop().await;
+
+		queue
+			.push(
+				InputEvent::GamepadUpdate(make_gamepad_update(0, 0x0001, 0x1000, 0, 0, (10, 0), (0, 0))),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+		for x in 11..=60i16 {
+			queue
+				.push(
+					InputEvent::GamepadUpdate(make_gamepad_update(0, 0x0001, 0x1000, 0, 0, (x, 0), (0, 0))),
+					feedback_tx.clone(),
+				)
+				.unwrap();
+		}
+		queue
+			.push(
+				InputEvent::GamepadUpdate(make_gamepad_update(0, 0x0001, 0, 0, 0, (61, 0), (0, 0))),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+		for x in 62..=100i16 {
+			queue
+				.push(
+					InputEvent::GamepadUpdate(make_gamepad_update(0, 0x0001, 0, 0, 0, (x, 0), (0, 0))),
+					feedback_tx.clone(),
+				)
+				.unwrap();
+		}
+
+		let mut observed = Vec::new();
+		for _ in 0..2 {
+			let Some((super::GamepadQueueEvent::Input(InputEvent::GamepadUpdate(update)), _)) = queue.pop().await
+			else {
+				panic!("expected GamepadUpdate");
+			};
+			let mut pad = super::virtual_pad::PadState::default();
+			update.apply_to_pad_state(&mut pad);
+			observed.push((update.button_flags(), pad.left_stick.0));
+		}
+		assert_eq!(observed, vec![(0x1000, 60), (0, 100)]);
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_preserves_trigger_taps_during_consumer_stall() {
+		for &(name, sequence) in &[
+			("full tap 0->255->0", [0u8, 255, 0].as_slice()),
+			("partial tap 0->64->0", [0u8, 64, 0].as_slice()),
+			("full->partial->release 0->255->16->0", [0u8, 255, 16, 0].as_slice()),
+		] {
+			let queue = super::GamepadEventQueue::new();
+			let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+
+			queue
+				.push(InputEvent::GamepadInfo(make_gamepad_info(0)), feedback_tx.clone())
+				.unwrap();
+			let _ = queue.pop().await;
+
+			for &trigger in sequence {
+				queue
+					.push(
+						InputEvent::GamepadUpdate(make_gamepad_update(0, 0x0001, 0, trigger, 0, (0, 0), (0, 0))),
+						feedback_tx.clone(),
+					)
+					.unwrap();
+			}
+
+			let mut pad = super::virtual_pad::PadState::default();
+			let mut observed = Vec::new();
+			for _ in 0..sequence.len() {
+				let Some((super::GamepadQueueEvent::Input(InputEvent::GamepadUpdate(update)), _)) = queue.pop().await
+				else {
+					panic!("{name}: expected GamepadUpdate");
+				};
+				update.apply_to_pad_state(&mut pad);
+				observed.push(pad.left_trigger);
+			}
+			assert_eq!(observed, sequence, "{name}: trigger transitions must not collapse");
+		}
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_evicts_oldest_per_slot_update_and_aux_on_saturation() {
+		let queue = super::GamepadEventQueue::new();
+		let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+
+		queue
+			.push(InputEvent::GamepadInfo(make_gamepad_info(0)), feedback_tx.clone())
+			.unwrap();
+		let _ = queue.pop().await;
+
+		// Push more distinct button transitions than MAX_QUEUED_UPDATES_PER_SLOT.
+		let total_updates = super::MAX_QUEUED_UPDATES_PER_SLOT + 10;
+		for i in 0..total_updates {
+			let buttons = (i % 2) as u32;
+			queue
+				.push(
+					InputEvent::GamepadUpdate(make_gamepad_update(0, 0x0001, buttons, 0, 0, (i as i16, 0), (0, 0))),
+					feedback_tx.clone(),
+				)
+				.unwrap();
+		}
+
+		// Push more aux events than MAX_QUEUED_AUX_EVENTS.
+		let total_aux = super::MAX_QUEUED_AUX_EVENTS + 12;
+		for i in 0..total_aux {
+			queue
+				.push(
+					InputEvent::GamepadMotion(make_gamepad_motion(0, i as f32)),
+					feedback_tx.clone(),
+				)
+				.unwrap();
+		}
+
+		{
+			let state = queue.state.lock().unwrap();
+			assert_eq!(state.slot_updates[0], super::MAX_QUEUED_UPDATES_PER_SLOT);
+			assert_eq!(state.aux_events, super::MAX_QUEUED_AUX_EVENTS);
+		}
+
+		let mut popped_updates = Vec::new();
+		let mut popped_aux = 0usize;
+		queue.close();
+		while let Some((event, _)) = queue.pop().await {
+			match event {
+				super::GamepadQueueEvent::Input(InputEvent::GamepadUpdate(update)) => {
+					let mut pad = super::virtual_pad::PadState::default();
+					update.apply_to_pad_state(&mut pad);
+					popped_updates.push(pad.left_stick.0);
+				},
+				super::GamepadQueueEvent::Input(InputEvent::GamepadMotion(_)) => popped_aux += 1,
+				other => panic!("unexpected event: {other:?}"),
+			}
+		}
+		assert_eq!(popped_updates.len(), super::MAX_QUEUED_UPDATES_PER_SLOT);
+		assert_eq!(popped_updates.first().copied(), Some(10));
+		assert_eq!(popped_updates.last().copied(), Some((total_updates - 1) as i16));
+		assert_eq!(popped_aux, super::MAX_QUEUED_AUX_EVENTS);
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_lifecycle_overflow_resyncs_only_affected_slots_and_preserves_identity() {
+		let queue = super::GamepadEventQueue::new();
+		let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+
+		// Connect slot 0 and pop it so slot 0 is unaffected by the overflow on slot 1.
+		queue
+			.push(InputEvent::GamepadInfo(make_gamepad_info(0)), feedback_tx.clone())
+			.unwrap();
+		let _ = queue.pop().await;
+
+		let identity = super::ControllerIdentity {
+			index: 1,
+			vendor: 0x054C,
+			product: 0x09CC,
+		};
+		queue
+			.push(InputEvent::ControllerIdentity(identity), feedback_tx.clone())
+			.unwrap();
+
+		// Overflow lifecycle queue on slot 1 while keeping slot 0 connected.
+		for i in 0..=super::MAX_QUEUED_LIFECYCLE_EVENTS {
+			queue
+				.push(InputEvent::GamepadInfo(make_gamepad_info(1)), feedback_tx.clone())
+				.unwrap();
+			queue
+				.push(
+					InputEvent::GamepadUpdate(make_gamepad_update(1, 0x0003, 0, 0, 0, (i as i16, 0), (0, 0))),
+					feedback_tx.clone(),
+				)
+				.unwrap();
+		}
+
+		queue.close();
+		let mut events = Vec::new();
+		while let Some((event, _)) = queue.pop().await {
+			events.push(event);
+		}
+
+		// First event must be Resync affecting only slot 1 (bit 1), NOT slot 0 (bit 0).
+		assert!(matches!(
+			events[0],
+			super::GamepadQueueEvent::Resync { reset_mask: 0x0002 }
+		));
+		// Followed by ControllerIdentity(1) then GamepadInfo(1) then latest GamepadUpdate(1).
+		assert!(matches!(
+			events[1],
+			super::GamepadQueueEvent::Input(InputEvent::ControllerIdentity(id)) if id == identity
+		));
+		assert!(matches!(
+			events[2],
+			super::GamepadQueueEvent::Input(InputEvent::GamepadInfo(ref info)) if info.index == 1
+		));
+		assert!(matches!(
+			events[3],
+			super::GamepadQueueEvent::Input(InputEvent::GamepadUpdate(ref u)) if u.index == 1 && u.active_gamepad_mask == 0x0003
+		));
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_lifecycle_overflow_final_disconnect_does_not_recreate() {
+		let queue = super::GamepadEventQueue::new();
+		let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+
+		for _ in 0..super::MAX_QUEUED_LIFECYCLE_EVENTS {
+			queue
+				.push(InputEvent::GamepadInfo(make_gamepad_info(0)), feedback_tx.clone())
+				.unwrap();
+		}
+		// Final event disconnects slot 0 (active_gamepad_mask == 0) and triggers overflow resync.
+		queue
+			.push(
+				InputEvent::GamepadUpdate(make_gamepad_update(0, 0x0000, 0, 0, 0, (0, 0), (0, 0))),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+
+		queue.close();
+		let mut events = Vec::new();
+		while let Some((event, _)) = queue.pop().await {
+			events.push(event);
+		}
+		assert_eq!(events.len(), 1);
+		assert!(matches!(
+			events[0],
+			super::GamepadQueueEvent::Resync { reset_mask: 0x0001 }
+		));
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_haptics_flood_is_bounded() {
+		let queue = super::GamepadEventQueue::new();
+		let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+
+		for _ in 0..200 {
+			queue
+				.push(InputEvent::GamepadEnableHaptics, feedback_tx.clone())
+				.unwrap();
+		}
+		let state = queue.state.lock().unwrap();
+		assert!(state.entries.len() <= super::MAX_QUEUED_LIFECYCLE_EVENTS);
+	}
+
+	#[tokio::test]
+	async fn isolated_input_dispatch_stall_comparison_vs_mpsc_channel_10() {
+		use std::time::{Duration, Instant};
+		let stall = Duration::from_millis(50);
+		let burst_len = 500i16;
+		let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(64);
+
+		// 1. Baseline (upstream-main): mpsc::channel(10) blocks caller on the 11th event during a worker stall.
+		let (base_tx, mut base_rx) = tokio::sync::mpsc::channel::<(InputEvent, _)>(10);
+		let base_worker = tokio::spawn(async move {
+			tokio::time::sleep(stall).await;
+			let mut count = 0usize;
+			while base_rx.recv().await.is_some() {
+				count += 1;
+			}
+			count
+		});
+		let base_start = Instant::now();
+		for i in 1..=burst_len {
+			let update = make_gamepad_update(0, 0x0001, 0, 0, 0, (i, -i), (0, 0));
+			base_tx
+				.send((InputEvent::GamepadUpdate(update), feedback_tx.clone()))
+				.await
+				.unwrap();
+		}
+		let base_dispatch_elapsed = base_start.elapsed();
+		drop(base_tx);
+		let base_received = base_worker.await.unwrap();
+
+		// 2. Candidate: GamepadEventQueue returns synchronously without stalling the control loop.
+		let queue = std::sync::Arc::new(super::GamepadEventQueue::new());
+		let worker_queue = queue.clone();
+		let cand_worker = tokio::spawn(async move {
+			tokio::time::sleep(stall).await;
+			let mut count = 0usize;
+			while worker_queue.pop().await.is_some() {
+				count += 1;
+			}
+			count
+		});
+		let cand_start = Instant::now();
+		for i in 1..=burst_len {
+			let update = make_gamepad_update(0, 0x0001, 0, 0, 0, (i, -i), (0, 0));
+			queue
+				.push(InputEvent::GamepadUpdate(update), feedback_tx.clone())
+				.unwrap();
+		}
+		let cand_dispatch_elapsed = cand_start.elapsed();
+		queue.close();
+		let cand_received = cand_worker.await.unwrap();
+
+		eprintln!(
+			"isolated input dispatch (50ms stall, {burst_len} updates): baseline mpsc(10)={base_dispatch_elapsed:?} ({base_received} drained) vs GamepadEventQueue={cand_dispatch_elapsed:?} ({cand_received} drained)"
+		);
+
+		assert!(
+			base_dispatch_elapsed >= Duration::from_millis(40),
+			"baseline mpsc(10) should stall caller during worker pause (got {base_dispatch_elapsed:?})"
+		);
+		assert!(
+			cand_dispatch_elapsed < Duration::from_millis(20),
+			"GamepadEventQueue dispatch must not wait for worker stall (got {cand_dispatch_elapsed:?})"
+		);
+		assert_eq!(base_received, burst_len as usize);
+		// Initial auto-connect lifecycle event + 1 coalesced steady-state update = 2 entries.
+		assert_eq!(cand_received, 2);
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_retains_touch_release_and_cancel_all_under_motion_saturation() {
+		let layout = super::gamepad::TouchLayout::new(super::virtual_pad::ProfileKind::DualSense, false);
+
+		for &(release_name, release_type) in &[
+			("UP", super::GamepadTouch::UP),
+			("CANCEL_ALL", super::GamepadTouch::CANCEL_ALL),
+		] {
+			for &motion_count in &[super::MAX_QUEUED_AUX_EVENTS - 1, super::MAX_QUEUED_AUX_EVENTS] {
+				let queue = super::GamepadEventQueue::new();
+				let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+				let mut pad = super::virtual_pad::PadState::default();
+				let mut next_touch_id = 0u8;
+
+				// Connect pad and consume DOWN so contact 0 is active on the virtual pad.
+				queue
+					.push(InputEvent::GamepadInfo(make_gamepad_info(0)), feedback_tx.clone())
+					.unwrap();
+				let _ = queue.pop().await;
+
+				queue
+					.push(
+						InputEvent::GamepadTouch(make_gamepad_touch(0, super::GamepadTouch::DOWN, 0, 0.5, 0.5)),
+						feedback_tx.clone(),
+					)
+					.unwrap();
+				let Some((super::GamepadQueueEvent::Input(InputEvent::GamepadTouch(down)), _)) = queue.pop().await
+				else {
+					panic!("{release_name} ({motion_count} motions): expected DOWN");
+				};
+				layout.apply_to_pad_state(&down, &mut next_touch_id, &mut pad);
+				assert!(
+					pad.touch[0].active,
+					"{release_name} ({motion_count} motions): contact must be active after DOWN"
+				);
+
+				// Queue release (UP or CANCEL_ALL) followed by 63 or 64 motion samples before the next drain.
+				queue
+					.push(
+						InputEvent::GamepadTouch(make_gamepad_touch(0, release_type, 0, 0.5, 0.5)),
+						feedback_tx.clone(),
+					)
+					.unwrap();
+				for i in 0..motion_count {
+					queue
+						.push(
+							InputEvent::GamepadMotion(make_gamepad_motion(0, i as f32)),
+							feedback_tx.clone(),
+						)
+						.unwrap();
+				}
+
+				{
+					let state = queue.state.lock().unwrap();
+					assert_eq!(state.aux_events, super::MAX_QUEUED_AUX_EVENTS);
+				}
+
+				queue.close();
+				while let Some((event, _)) = queue.pop().await {
+					if let super::GamepadQueueEvent::Input(InputEvent::GamepadTouch(touch)) = event {
+						layout.apply_to_pad_state(&touch, &mut next_touch_id, &mut pad);
+					}
+				}
+
+				assert!(
+					!pad.touch[0].active,
+					"{release_name} ({motion_count} motions): final contact must be inactive after drain"
+				);
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_resynchronizes_touch_state_on_non_replaceable_touch_overflow() {
+		let layout = super::gamepad::TouchLayout::new(super::virtual_pad::ProfileKind::DualSense, false);
+		let queue = super::GamepadEventQueue::new();
+		let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+		let mut pad = super::virtual_pad::PadState::default();
+		let mut next_touch_id = 0u8;
+
+		// Consume DOWN on pointer 0 so contact 0 is active.
+		queue
+			.push(
+				InputEvent::GamepadTouch(make_gamepad_touch(0, super::GamepadTouch::DOWN, 0, 0.25, 0.5)),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+		let Some((super::GamepadQueueEvent::Input(InputEvent::GamepadTouch(down)), _)) = queue.pop().await else {
+			panic!("expected DOWN");
+		};
+		layout.apply_to_pad_state(&down, &mut next_touch_id, &mut pad);
+		assert!(pad.touch[0].active);
+
+		// Queue UP on pointer 0, then overflow the aux queue with non-replaceable DOWN/UP transitions
+		// on pointer 1 so UP on pointer 0 is evicted.
+		queue
+			.push(
+				InputEvent::GamepadTouch(make_gamepad_touch(0, super::GamepadTouch::UP, 0, 0.25, 0.5)),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+		for i in 0..super::MAX_QUEUED_AUX_EVENTS {
+			let event_type = if i % 2 == 0 {
+				super::GamepadTouch::DOWN
+			} else {
+				super::GamepadTouch::UP
+			};
+			queue
+				.push(
+					InputEvent::GamepadTouch(make_gamepad_touch(0, event_type, 1, 0.75, 0.5)),
+					feedback_tx.clone(),
+				)
+				.unwrap();
+		}
+
+		// A subsequent motion sample must not evict any queued touch transition either.
+		queue
+			.push(
+				InputEvent::GamepadMotion(make_gamepad_motion(0, 1.0)),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+
+		{
+			let state = queue.state.lock().unwrap();
+			assert_eq!(state.aux_events, super::MAX_QUEUED_AUX_EVENTS);
+		}
+
+		queue.close();
+		while let Some((event, _)) = queue.pop().await {
+			if let super::GamepadQueueEvent::Input(InputEvent::GamepadTouch(touch)) = event {
+				layout.apply_to_pad_state(&touch, &mut next_touch_id, &mut pad);
+			}
+		}
+
+		assert!(
+			!pad.touch[0].active,
+			"evicted pointer 0 UP must be resynchronized via CANCEL_ALL so contact 0 ends inactive"
+		);
+		assert!(!pad.touch[1].active, "pointer 1 ended on UP and must also be inactive");
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn prepared_pad_relay_retires_stale_feedback_on_direct_replacement() {
+		use super::gamepad::{FeedbackDispatcher, request_motion_events};
+		use super::virtual_pad::ProfileKind;
+		use crate::session::stream::control::FeedbackCommand;
+		use crate::session::stream::control::feedback::RumbleCommand;
+
+		const PRODUCTION_FEEDBACK_CAPACITY: usize = 64;
+		let local = tokio::task::LocalSet::new();
+		local
+			.run_until(async {
+				let (client_tx, mut client_rx) = tokio::sync::mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+				let pad_id = 1u16;
+
+				// Prepare a pad relay and bind it to the client channel as in GamepadSlot::take.
+				let (prepared, relay_tx) = super::PreparedPad::relay(ProfileKind::DualSense);
+				let old_dispatcher = FeedbackDispatcher::new(relay_tx, pad_id);
+				prepared.bind(client_tx.clone(), pad_id);
+
+				// Queue 45000 via the relay, drop the old dispatcher, then send motion requests
+				// and rumble 0 through a direct replacement before yielding (even with an empty client channel).
+				old_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+					id: pad_id,
+					low_frequency: 45_000,
+					high_frequency: 45_000,
+				}));
+				drop(old_dispatcher);
+
+				let replacement = FeedbackDispatcher::new(client_tx.clone(), pad_id);
+				request_motion_events(ProfileKind::DualSense, pad_id, &replacement);
+				replacement.send(FeedbackCommand::Rumble(RumbleCommand {
+					id: pad_id,
+					low_frequency: 0,
+					high_frequency: 0,
+				}));
+				drop(replacement);
+				drop(client_tx);
+
+				let mut enabled_motion_axes = Vec::new();
+				let mut pad_rumbles = Vec::new();
+				while let Some(command) = tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.recv())
+					.await
+					.expect("client feedback drain should not stall")
+				{
+					match command {
+						FeedbackCommand::EnableMotionEvent(cmd) if cmd.id == pad_id => {
+							enabled_motion_axes.push((cmd.motion_type, cmd.report_rate));
+						},
+						FeedbackCommand::Rumble(cmd) if cmd.id == pad_id => {
+							pad_rumbles.push((cmd.low_frequency, cmd.high_frequency));
+						},
+						_ => {},
+					}
+				}
+
+				assert_eq!(
+					enabled_motion_axes,
+					vec![(1, 100), (2, 100)],
+					"both DualSense motion axes must arrive for the direct replacement pad"
+				);
+				assert_eq!(
+					pad_rumbles,
+					vec![(0, 0)],
+					"stale relay rumble 45000 must be retired at the client slot boundary and never overtake 0"
+				);
+			})
+			.await;
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn prepared_pad_relay_reissues_stop_when_start_already_reached_client() {
+		use super::gamepad::{FeedbackDispatcher, request_motion_events};
+		use super::virtual_pad::ProfileKind;
+		use crate::session::stream::control::FeedbackCommand;
+		use crate::session::stream::control::feedback::RumbleCommand;
+
+		const PRODUCTION_FEEDBACK_CAPACITY: usize = 64;
+		let local = tokio::task::LocalSet::new();
+		local
+			.run_until(async {
+				let (client_tx, mut client_rx) = tokio::sync::mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+				let pad_id = 1u16;
+
+				let (prepared, relay_tx) = super::PreparedPad::relay(ProfileKind::DualSense);
+				let old_dispatcher = FeedbackDispatcher::new(relay_tx, pad_id);
+				prepared.bind(client_tx.clone(), pad_id);
+
+				// Send rumble 45000 through the relay and let it reach the client channel.
+				old_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+					id: pad_id,
+					low_frequency: 45_000,
+					high_frequency: 45_000,
+				}));
+				let first = tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.recv())
+					.await
+					.expect("initial relay rumble should reach client")
+					.expect("client channel should remain open");
+				assert!(matches!(
+					first,
+					FeedbackCommand::Rumble(RumbleCommand {
+						id: 1,
+						low_frequency: 45_000,
+						high_frequency: 45_000
+					})
+				));
+
+				// Queue stop via the relay, drop the old dispatcher, and before yielding replace
+				// directly with motion requests only (no new rumble).
+				old_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+					id: pad_id,
+					low_frequency: 0,
+					high_frequency: 0,
+				}));
+				drop(old_dispatcher);
+
+				let replacement = FeedbackDispatcher::new(client_tx.clone(), pad_id);
+				request_motion_events(ProfileKind::DualSense, pad_id, &replacement);
+				drop(replacement);
+				drop(client_tx);
+
+				let mut enabled_motion_axes = Vec::new();
+				let mut pad_rumbles = Vec::new();
+				while let Some(command) = tokio::time::timeout(std::time::Duration::from_secs(1), client_rx.recv())
+					.await
+					.expect("client feedback drain should not stall")
+				{
+					match command {
+						FeedbackCommand::EnableMotionEvent(cmd) if cmd.id == pad_id => {
+							enabled_motion_axes.push((cmd.motion_type, cmd.report_rate));
+						},
+						FeedbackCommand::Rumble(cmd) if cmd.id == pad_id => {
+							pad_rumbles.push((cmd.low_frequency, cmd.high_frequency));
+						},
+						_ => {},
+					}
+				}
+
+				assert_eq!(
+					pad_rumbles,
+					vec![(0, 0)],
+					"replacement must reissue a single stop when the relay's start already reached the client"
+				);
+				assert_eq!(
+					enabled_motion_axes,
+					vec![(1, 100), (2, 100)],
+					"both DualSense motion axes must arrive for the replacement pad"
+				);
+			})
+			.await;
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_lifecycle_resync_preserves_prepared_pad_and_explicit_disconnect_still_works() {
+		let queue = super::GamepadEventQueue::new();
+		let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+
+		// Pad 0 was prepared at launch (no arrival sent to the queue yet).
+		// Slot 1 reports active mask 0x0003 (both pad 0 and pad 1 active), then overflows
+		// the lifecycle queue with slot 1 arrivals.
+		queue
+			.push(
+				InputEvent::GamepadUpdate(make_gamepad_update(1, 0x0003, 0, 0, 0, (10, 0), (0, 0))),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+		for _ in 0..super::MAX_QUEUED_LIFECYCLE_EVENTS {
+			queue
+				.push(InputEvent::GamepadInfo(make_gamepad_info(1)), feedback_tx.clone())
+				.unwrap();
+		}
+
+		// Drain the resync sequence without closing the queue yet.
+		let mut resync_events = Vec::new();
+		for _ in 0..3 {
+			let (event, _) = queue.pop().await.expect("expected resync event");
+			resync_events.push(event);
+		}
+
+		assert!(matches!(
+			resync_events[0],
+			super::GamepadQueueEvent::Resync { reset_mask: 0x0002 }
+		));
+		assert!(matches!(
+			resync_events[1],
+			super::GamepadQueueEvent::Input(InputEvent::GamepadInfo(ref info)) if info.index == 1
+		));
+		assert!(matches!(
+			resync_events[2],
+			super::GamepadQueueEvent::Input(InputEvent::GamepadUpdate(ref u))
+				if u.index == 1 && u.active_gamepad_mask == 0x0003
+		));
+
+		// A subsequent explicit 0x0002 must still be treated as disconnecting pad 0.
+		queue
+			.push(
+				InputEvent::GamepadUpdate(make_gamepad_update(1, 0x0002, 0, 0, 0, (20, 0), (0, 0))),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+		{
+			let state = queue.state.lock().unwrap();
+			assert_eq!(state.reported_active_mask, 0x0002);
+			assert!(matches!(
+				state.entries.back().map(|e| e.kind),
+				Some(super::QueueEntryKind::Lifecycle { affected_mask: 0x0001 })
+			));
+		}
+
+		let (disconnect_event, _) = queue.pop().await.expect("expected disconnect update");
+		assert!(matches!(
+			disconnect_event,
+			super::GamepadQueueEvent::Input(InputEvent::GamepadUpdate(ref u))
+				if u.index == 1 && u.active_gamepad_mask == 0x0002
+		));
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_evicts_replaceable_touch_move_before_pad_sound_status() {
+		let layout = super::gamepad::TouchLayout::new(super::virtual_pad::ProfileKind::DualSense, false);
+		let queue = super::GamepadEventQueue::new();
+		let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+		let mut pad = super::virtual_pad::PadState::default();
+		let mut next_touch_id = 0u8;
+
+		// Consume DOWN so pointer 0 is active on the virtual pad.
+		queue
+			.push(
+				InputEvent::GamepadTouch(make_gamepad_touch(0, super::GamepadTouch::DOWN, 0, 0.5, 0.5)),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+		let Some((super::GamepadQueueEvent::Input(InputEvent::GamepadTouch(down)), _)) = queue.pop().await else {
+			panic!("expected DOWN");
+		};
+		layout.apply_to_pad_state(&down, &mut next_touch_id, &mut pad);
+		assert!(pad.touch[0].active);
+
+		// Queue one PadSound::Status and 63 touch moves (filling MAX_QUEUED_AUX_EVENTS), then touch UP.
+		queue
+			.push(
+				InputEvent::PadSound(super::PadSoundMessage::Status { pad: 0, flags: 0x03 }),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+		for i in 0..(super::MAX_QUEUED_AUX_EVENTS - 1) {
+			let x = (i as f32) / (super::MAX_QUEUED_AUX_EVENTS as f32);
+			queue
+				.push(
+					InputEvent::GamepadTouch(make_gamepad_touch(0, super::GamepadTouch::MOVE, 0, x, 0.5)),
+					feedback_tx.clone(),
+				)
+				.unwrap();
+		}
+		queue
+			.push(
+				InputEvent::GamepadTouch(make_gamepad_touch(0, super::GamepadTouch::UP, 0, 0.9, 0.5)),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+
+		{
+			let state = queue.state.lock().unwrap();
+			assert_eq!(state.aux_events, super::MAX_QUEUED_AUX_EVENTS);
+			assert_eq!(state.touch_resync_mask, 0);
+		}
+
+		queue.close();
+		let mut saw_status = false;
+		let mut move_count = 0usize;
+		while let Some((event, _)) = queue.pop().await {
+			match event {
+				super::GamepadQueueEvent::Input(InputEvent::PadSound(super::PadSoundMessage::Status {
+					pad: 0,
+					flags: 0x03,
+				})) => {
+					saw_status = true;
+				},
+				super::GamepadQueueEvent::Input(InputEvent::GamepadTouch(touch)) => {
+					if touch.is_replaceable() {
+						move_count += 1;
+					}
+					layout.apply_to_pad_state(&touch, &mut next_touch_id, &mut pad);
+				},
+				other => panic!("unexpected event: {other:?}"),
+			}
+		}
+
+		assert!(
+			saw_status,
+			"PadSound::Status must not be evicted when replaceable touch moves are queued"
+		);
+		assert_eq!(
+			move_count,
+			super::MAX_QUEUED_AUX_EVENTS - 2,
+			"one replaceable touch move should have been evicted to make room for UP"
+		);
+		assert!(
+			!pad.touch[0].active,
+			"touch UP transition must be preserved so contact 0 ends inactive"
+		);
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_lifecycle_resync_replays_identity_without_resetting_prepared_pad() {
+		let ds4_identity = super::ControllerIdentity {
+			index: 0,
+			vendor: 0x054C,
+			product: 0x09CC,
+		};
+
+		// Test both overflow boundaries:
+		// - 31 slot-1 arrivals: ControllerIdentity(0) is event 33 and overflows before GamepadInfo(0).
+		// - 30 slot-1 arrivals: ControllerIdentity(0) is event 32 and GamepadInfo(0) overflows at event 33.
+		for &(slot1_arrivals, expect_pad0_reset) in &[
+			(super::MAX_QUEUED_LIFECYCLE_EVENTS - 1, false),
+			(super::MAX_QUEUED_LIFECYCLE_EVENTS - 2, true),
+		] {
+			let queue = super::GamepadEventQueue::new();
+			let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+
+			// Pad 0 is prepared at launch (consumer holds it; queue has not seen slot 0 yet).
+			queue
+				.push(
+					InputEvent::GamepadUpdate(make_gamepad_update(1, 0x0003, 0, 0, 0, (10, 0), (0, 0))),
+					feedback_tx.clone(),
+				)
+				.unwrap();
+			for _ in 0..slot1_arrivals {
+				queue
+					.push(InputEvent::GamepadInfo(make_gamepad_info(1)), feedback_tx.clone())
+					.unwrap();
+			}
+			queue
+				.push(InputEvent::ControllerIdentity(ds4_identity), feedback_tx.clone())
+				.unwrap();
+			queue
+				.push(InputEvent::GamepadInfo(make_gamepad_info(0)), feedback_tx.clone())
+				.unwrap();
+
+			queue.close();
+
+			let mut pad0_prepared = true;
+			let mut pad0_identity: Option<super::ControllerIdentity> = None;
+			let mut observed_identity_on_arrival: Option<Option<super::ControllerIdentity>> = None;
+			let mut pad0_prepared_at_arrival: Option<bool> = None;
+			let mut resync_masks = Vec::new();
+
+			while let Some((event, _)) = queue.pop().await {
+				match event {
+					super::GamepadQueueEvent::Resync { reset_mask } => {
+						resync_masks.push(reset_mask);
+						if reset_mask & 0x0001 != 0 {
+							pad0_prepared = false;
+						}
+					},
+					super::GamepadQueueEvent::Input(InputEvent::ControllerIdentity(identity))
+						if identity.index == 0 =>
+					{
+						pad0_identity = Some(identity);
+					},
+					super::GamepadQueueEvent::Input(InputEvent::GamepadInfo(info)) if info.index == 0 => {
+						observed_identity_on_arrival = Some(pad0_identity);
+						pad0_prepared_at_arrival = Some(pad0_prepared);
+					},
+					super::GamepadQueueEvent::Input(InputEvent::GamepadUpdate(update))
+						if update.active_gamepad_mask & 0x0001 == 0 =>
+					{
+						pad0_prepared = false;
+					},
+					_ => {},
+				}
+			}
+
+			let expected_mask = if expect_pad0_reset { 0x0003 } else { 0x0002 };
+			assert_eq!(
+				resync_masks,
+				vec![expected_mask],
+				"slot1_arrivals={slot1_arrivals}: unexpected reset_mask"
+			);
+			assert_eq!(
+				observed_identity_on_arrival,
+				Some(Some(ds4_identity)),
+				"slot1_arrivals={slot1_arrivals}: DualShock 4 identity must be replayed before GamepadInfo(0)"
+			);
+			assert_eq!(
+				pad0_prepared_at_arrival,
+				Some(!expect_pad0_reset),
+				"slot1_arrivals={slot1_arrivals}: prepared pad 0 must not be reset solely for ControllerIdentity"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn gamepad_queue_repeated_lifecycle_overflow_retains_identity_without_resetting_slot() {
+		let ds4_identity = super::ControllerIdentity {
+			index: 0,
+			vendor: 0x054C,
+			product: 0x09CC,
+		};
+		let queue = super::GamepadEventQueue::new();
+		let (feedback_tx, _feedback_rx) = tokio::sync::mpsc::channel(4);
+
+		// First overflow happens on ControllerIdentity(0).
+		queue
+			.push(
+				InputEvent::GamepadUpdate(make_gamepad_update(1, 0x0003, 0, 0, 0, (10, 0), (0, 0))),
+				feedback_tx.clone(),
+			)
+			.unwrap();
+		for _ in 0..(super::MAX_QUEUED_LIFECYCLE_EVENTS - 1) {
+			queue
+				.push(InputEvent::GamepadInfo(make_gamepad_info(1)), feedback_tx.clone())
+				.unwrap();
+		}
+		queue
+			.push(InputEvent::ControllerIdentity(ds4_identity), feedback_tx.clone())
+			.unwrap();
+
+		// Trigger a second overflow on slot 1 before GamepadInfo(0) arrives.
+		for _ in 0..super::MAX_QUEUED_LIFECYCLE_EVENTS {
+			queue
+				.push(InputEvent::GamepadInfo(make_gamepad_info(1)), feedback_tx.clone())
+				.unwrap();
+		}
+		queue
+			.push(InputEvent::GamepadInfo(make_gamepad_info(0)), feedback_tx.clone())
+			.unwrap();
+
+		queue.close();
+
+		let mut events = Vec::new();
+		while let Some((event, _)) = queue.pop().await {
+			events.push(event);
+		}
+
+		assert!(matches!(
+			events[0],
+			super::GamepadQueueEvent::Resync { reset_mask: 0x0002 }
+		));
+		let identity_pos = events
+			.iter()
+			.position(
+				|e| matches!(e, super::GamepadQueueEvent::Input(InputEvent::ControllerIdentity(id)) if *id == ds4_identity),
+			)
+			.expect("ControllerIdentity(0) must survive repeated lifecycle overflow");
+		let info0_pos = events
+			.iter()
+			.position(
+				|e| matches!(e, super::GamepadQueueEvent::Input(InputEvent::GamepadInfo(info)) if info.index == 0),
+			)
+			.expect("GamepadInfo(0) must be present");
+		assert!(
+			identity_pos < info0_pos,
+			"ControllerIdentity(0) must be replayed before GamepadInfo(0)"
+		);
 	}
 }

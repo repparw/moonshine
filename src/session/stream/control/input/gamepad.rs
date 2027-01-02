@@ -1,8 +1,9 @@
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize};
 use strum_macros::FromRepr;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use super::pad_sound::{self, PadSound, PadSoundConfig, PadSoundMessage};
 use super::virtual_pad::usb::UsbPad;
@@ -141,7 +142,7 @@ impl GamepadConfig {
 	}
 }
 
-#[derive(Debug, FromRepr)]
+#[derive(Clone, Copy, Debug, FromRepr)]
 #[repr(u8)]
 pub(crate) enum GamepadKind {
 	Unknown = 0x00,
@@ -189,7 +190,7 @@ enum GamepadCapability {
 	SteamSettings = 0x2000,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct GamepadInfo {
 	pub index: u8,
 	kind: GamepadKind,
@@ -342,6 +343,32 @@ pub(crate) struct GamepadTouch {
 }
 
 impl GamepadTouch {
+	pub(crate) const DOWN: u8 = 0x01;
+	pub(crate) const UP: u8 = 0x02;
+	pub(crate) const MOVE: u8 = 0x03;
+	pub(crate) const CANCEL: u8 = 0x04;
+	pub(crate) const HOVER_LEAVE: u8 = 0x06;
+	pub(crate) const CANCEL_ALL: u8 = 0x07;
+
+	pub(crate) fn is_replaceable(&self) -> bool {
+		!matches!(
+			self.event_type,
+			Self::DOWN | Self::UP | Self::CANCEL | Self::HOVER_LEAVE | Self::CANCEL_ALL
+		)
+	}
+
+	pub(crate) fn cancel_all(index: u8) -> Self {
+		Self {
+			index,
+			event_type: Self::CANCEL_ALL,
+			touchpad: 0,
+			pointer_id: 0,
+			x: 0.0,
+			y: 0.0,
+			_pressure: 0.0,
+		}
+	}
+
 	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
 		const EXPECTED_SIZE: usize =
 			std::mem::size_of::<u8>()    // index
@@ -375,7 +402,7 @@ impl GamepadTouch {
 	}
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct GamepadUpdate {
 	pub index: u16,
 	pub active_gamepad_mask: u16,
@@ -433,6 +460,21 @@ impl GamepadUpdate {
 
 	pub fn button_flags(&self) -> u32 {
 		self.button_flags
+	}
+
+	pub fn left_trigger(&self) -> u8 {
+		self.left_trigger
+	}
+
+	pub fn right_trigger(&self) -> u8 {
+		self.right_trigger
+	}
+
+	pub(crate) fn apply_to_pad_state(&self, state: &mut virtual_pad::PadState) {
+		state.left_stick = self.left_stick;
+		state.right_stick = self.right_stick;
+		state.left_trigger = self.left_trigger;
+		state.right_trigger = self.right_trigger;
 	}
 }
 
@@ -538,9 +580,473 @@ impl GamepadBattery {
 	}
 }
 
+const MAX_PENDING_EXTENSION_FEEDBACK: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplaceableFeedbackKey {
+	Rumble(u16),
+	RumbleTriggers(u16),
+	SetLed(u16),
+	TriggerEffect(u16),
+	EnableMotionEvent { id: u16, motion_type: u8 },
+}
+
+fn replaceable_feedback_key(command: &FeedbackCommand) -> Option<ReplaceableFeedbackKey> {
+	match command {
+		FeedbackCommand::Rumble(cmd) => Some(ReplaceableFeedbackKey::Rumble(cmd.id)),
+		FeedbackCommand::RumbleTriggers(cmd) => Some(ReplaceableFeedbackKey::RumbleTriggers(cmd.id)),
+		FeedbackCommand::SetLed(cmd) => Some(ReplaceableFeedbackKey::SetLed(cmd.id)),
+		FeedbackCommand::TriggerEffect(cmd) => Some(ReplaceableFeedbackKey::TriggerEffect(cmd.id)),
+		FeedbackCommand::EnableMotionEvent(cmd) => Some(ReplaceableFeedbackKey::EnableMotionEvent {
+			id: cmd.id,
+			motion_type: cmd.motion_type,
+		}),
+		FeedbackCommand::Extension { .. } => None,
+	}
+}
+
+enum SentMotorEffect {
+	Rumble { slot: u16, active: bool },
+	TriggerRumble { slot: u16, active: bool },
+}
+
+fn sent_motor_effect(command: &FeedbackCommand) -> Option<SentMotorEffect> {
+	match command {
+		FeedbackCommand::Rumble(cmd) => Some(SentMotorEffect::Rumble {
+			slot: cmd.id,
+			active: cmd.low_frequency != 0 || cmd.high_frequency != 0,
+		}),
+		FeedbackCommand::RumbleTriggers(cmd) => Some(SentMotorEffect::TriggerRumble {
+			slot: cmd.id,
+			active: cmd.left != 0 || cmd.right != 0,
+		}),
+		_ => None,
+	}
+}
+
+struct PendingFeedbackEntry {
+	slot: u16,
+	generation: u64,
+	command: FeedbackCommand,
+}
+
+struct PendingFeedback {
+	queue: VecDeque<PendingFeedbackEntry>,
+	pending_extensions: usize,
+	active_handles: usize,
+	slot_generations: HashMap<u16, u64>,
+	slot_active_rumble: HashSet<u16>,
+	slot_active_trigger_rumble: HashSet<u16>,
+	exited: bool,
+}
+
+impl PendingFeedback {
+	fn new() -> Self {
+		Self {
+			queue: VecDeque::new(),
+			pending_extensions: 0,
+			active_handles: 0,
+			slot_generations: HashMap::new(),
+			slot_active_rumble: HashSet::new(),
+			slot_active_trigger_rumble: HashSet::new(),
+			exited: false,
+		}
+	}
+
+	fn record_sent(&mut self, effect: Option<SentMotorEffect>) {
+		match effect {
+			Some(SentMotorEffect::Rumble { slot, active: true }) => {
+				self.slot_active_rumble.insert(slot);
+			},
+			Some(SentMotorEffect::Rumble { slot, active: false }) => {
+				self.slot_active_rumble.remove(&slot);
+			},
+			Some(SentMotorEffect::TriggerRumble { slot, active: true }) => {
+				self.slot_active_trigger_rumble.insert(slot);
+			},
+			Some(SentMotorEffect::TriggerRumble { slot, active: false }) => {
+				self.slot_active_trigger_rumble.remove(&slot);
+			},
+			None => {},
+		}
+	}
+
+	fn register_slot(&mut self, slot: u16) -> u64 {
+		let generation = self.slot_generations.entry(slot).or_insert(0);
+		*generation += 1;
+		let current_gen = *generation;
+		let needs_rumble_stop = self.slot_active_rumble.contains(&slot);
+		let needs_trigger_stop = self.slot_active_trigger_rumble.contains(&slot);
+		let mut preserved_rumble_stop = false;
+		let mut preserved_trigger_stop = false;
+
+		self.queue.retain_mut(|entry| {
+			if entry.slot != slot || entry.generation == current_gen {
+				return true;
+			}
+			if needs_rumble_stop
+				&& matches!(
+					entry.command,
+					FeedbackCommand::Rumble(ref cmd) if cmd.low_frequency == 0 && cmd.high_frequency == 0
+				) {
+				entry.generation = current_gen;
+				preserved_rumble_stop = true;
+				return true;
+			}
+			if needs_trigger_stop
+				&& matches!(
+					entry.command,
+					FeedbackCommand::RumbleTriggers(ref cmd) if cmd.left == 0 && cmd.right == 0
+				) {
+				entry.generation = current_gen;
+				preserved_trigger_stop = true;
+				return true;
+			}
+			if replaceable_feedback_key(&entry.command).is_none() {
+				self.pending_extensions = self.pending_extensions.saturating_sub(1);
+			}
+			false
+		});
+
+		if needs_rumble_stop && !preserved_rumble_stop {
+			self.push(
+				slot,
+				current_gen,
+				FeedbackCommand::Rumble(RumbleCommand {
+					id: slot,
+					low_frequency: 0,
+					high_frequency: 0,
+				}),
+			);
+		}
+		if needs_trigger_stop && !preserved_trigger_stop {
+			self.push(
+				slot,
+				current_gen,
+				FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+					id: slot,
+					left: 0,
+					right: 0,
+				}),
+			);
+		}
+
+		self.active_handles += 1;
+		current_gen
+	}
+
+	fn is_current(&self, slot: u16, generation: u64) -> bool {
+		self.slot_generations.get(&slot).copied() == Some(generation)
+	}
+
+	fn push(&mut self, slot: u16, generation: u64, command: FeedbackCommand) {
+		if let Some(key) = replaceable_feedback_key(&command) {
+			if let Some(existing) = self
+				.queue
+				.iter_mut()
+				.find(|entry| replaceable_feedback_key(&entry.command) == Some(key))
+			{
+				existing.slot = slot;
+				existing.generation = generation;
+				existing.command = command;
+				return;
+			}
+			self.queue.push_back(PendingFeedbackEntry {
+				slot,
+				generation,
+				command,
+			});
+			return;
+		}
+
+		if self.pending_extensions >= MAX_PENDING_EXTENSION_FEEDBACK
+			&& let Some(pos) = self
+				.queue
+				.iter()
+				.position(|entry| replaceable_feedback_key(&entry.command).is_none())
+		{
+			self.queue.remove(pos);
+			self.pending_extensions = self.pending_extensions.saturating_sub(1);
+		}
+		self.queue.push_back(PendingFeedbackEntry {
+			slot,
+			generation,
+			command,
+		});
+		self.pending_extensions += 1;
+	}
+
+	fn pop_front(&mut self) -> Option<FeedbackCommand> {
+		while let Some(entry) = self.queue.pop_front() {
+			if replaceable_feedback_key(&entry.command).is_none() {
+				self.pending_extensions = self.pending_extensions.saturating_sub(1);
+			}
+			if self.is_current(entry.slot, entry.generation) {
+				return Some(entry.command);
+			}
+		}
+		None
+	}
+
+	fn enqueue_terminal_stops(&mut self) -> bool {
+		let mut rumble_slots: Vec<u16> = self.slot_active_rumble.iter().copied().collect();
+		rumble_slots.sort_unstable();
+		for slot in rumble_slots {
+			let generation = self.slot_generations.get(&slot).copied().unwrap_or(0);
+			self.push(
+				slot,
+				generation,
+				FeedbackCommand::Rumble(RumbleCommand {
+					id: slot,
+					low_frequency: 0,
+					high_frequency: 0,
+				}),
+			);
+		}
+
+		let mut trigger_slots: Vec<u16> = self.slot_active_trigger_rumble.iter().copied().collect();
+		trigger_slots.sort_unstable();
+		for slot in trigger_slots {
+			let generation = self.slot_generations.get(&slot).copied().unwrap_or(0);
+			self.push(
+				slot,
+				generation,
+				FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+					id: slot,
+					left: 0,
+					right: 0,
+				}),
+			);
+		}
+
+		!self.queue.is_empty()
+	}
+}
+
+struct FeedbackChannelState {
+	tx: mpsc::Sender<FeedbackCommand>,
+	pending: StdMutex<PendingFeedback>,
+	wake: Notify,
+}
+
+fn feedback_channel_registry() -> &'static StdMutex<Vec<Weak<FeedbackChannelState>>> {
+	static REGISTRY: OnceLock<StdMutex<Vec<Weak<FeedbackChannelState>>>> = OnceLock::new();
+	REGISTRY.get_or_init(|| StdMutex::new(Vec::new()))
+}
+
+/// Non-blocking feedback sender that buffers commands on transient channel saturation
+/// and flushes them asynchronously via `reserve().await` once the consumer drains.
+///
+/// Coalescing is strictly confined to replaceable per-pad state (`Rumble`, `RumbleTriggers`,
+/// `SetLed`, `TriggerEffect`, and per-axis `EnableMotionEvent`); `Extension` commands are
+/// never coalesced and use a separate bounded FIFO budget so floods cannot evict motion
+/// enable requests or rumble stops.
+///
+/// Dispatchers targeting the same client feedback channel share a single flush loop and
+/// track per-slot generations so retired pad instances cannot overtake newer state after
+/// pad replacement (for example, when `gains_haptics` replaces a pad at the same index).
+pub(crate) struct FeedbackDispatcher {
+	shared: Arc<FeedbackChannelState>,
+	slot: u16,
+	generation: u64,
+}
+
+impl Clone for FeedbackDispatcher {
+	fn clone(&self) -> Self {
+		let mut state = self
+			.shared
+			.pending
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		state.active_handles += 1;
+		drop(state);
+		Self {
+			shared: self.shared.clone(),
+			slot: self.slot,
+			generation: self.generation,
+		}
+	}
+}
+
+impl Drop for FeedbackDispatcher {
+	fn drop(&mut self) {
+		let mut state = self
+			.shared
+			.pending
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		state.active_handles = state.active_handles.saturating_sub(1);
+		let should_wake = state.active_handles == 0;
+		drop(state);
+		if should_wake {
+			self.shared.wake.notify_one();
+		}
+	}
+}
+
+impl FeedbackDispatcher {
+	pub(crate) fn new(tx: mpsc::Sender<FeedbackCommand>, slot: u16) -> Self {
+		let mut registry = feedback_channel_registry()
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		registry.retain(|entry| entry.strong_count() > 0);
+
+		for entry in registry.iter() {
+			if let Some(shared) = entry.upgrade()
+				&& shared.tx.same_channel(&tx)
+			{
+				let mut state = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+				if !state.exited {
+					let generation = state.register_slot(slot);
+					let should_wake = !state.queue.is_empty();
+					drop(state);
+					if should_wake {
+						shared.wake.notify_one();
+					}
+					return Self {
+						shared,
+						slot,
+						generation,
+					};
+				}
+			}
+		}
+
+		let mut pending = PendingFeedback::new();
+		let generation = pending.register_slot(slot);
+		let shared = Arc::new(FeedbackChannelState {
+			tx,
+			pending: StdMutex::new(pending),
+			wake: Notify::new(),
+		});
+		registry.push(Arc::downgrade(&shared));
+		drop(registry);
+
+		tokio::spawn(run_feedback_flush_loop(shared.clone()));
+		Self {
+			shared,
+			slot,
+			generation,
+		}
+	}
+
+	pub(crate) fn is_retired(&self) -> bool {
+		let state = self
+			.shared
+			.pending
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		state.exited || !state.is_current(self.slot, self.generation)
+	}
+
+	pub(crate) fn send(&self, command: FeedbackCommand) {
+		let mut state = self
+			.shared
+			.pending
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		if state.exited || !state.is_current(self.slot, self.generation) {
+			return;
+		}
+		if state.queue.is_empty() {
+			let effect = sent_motor_effect(&command);
+			match self.shared.tx.try_send(command) {
+				Ok(()) => {
+					state.record_sent(effect);
+					return;
+				},
+				Err(mpsc::error::TrySendError::Closed(_)) => return,
+				Err(mpsc::error::TrySendError::Full(cmd)) => {
+					state.push(self.slot, self.generation, cmd);
+				},
+			}
+		} else {
+			state.push(self.slot, self.generation, command);
+		}
+		drop(state);
+		self.shared.wake.notify_one();
+	}
+}
+
+async fn run_feedback_flush_loop(shared: Arc<FeedbackChannelState>) {
+	loop {
+		let has_pending = {
+			let mut state = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+			if state.queue.is_empty() {
+				if state.active_handles == 0 {
+					if state.enqueue_terminal_stops() {
+						true
+					} else {
+						state.exited = true;
+						return;
+					}
+				} else {
+					false
+				}
+			} else {
+				true
+			}
+		};
+
+		if !has_pending {
+			let notified = shared.wake.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+			{
+				let mut state = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+				if !state.queue.is_empty() {
+					continue;
+				}
+				if state.active_handles == 0 {
+					if state.enqueue_terminal_stops() {
+						continue;
+					}
+					state.exited = true;
+					return;
+				}
+			}
+			notified.await;
+			continue;
+		}
+
+		let Ok(permit) = shared.tx.reserve().await else {
+			let mut state = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+			state.queue.clear();
+			state.pending_extensions = 0;
+			state.exited = true;
+			return;
+		};
+
+		// Send while holding the pending lock so a concurrent fast-path try_send
+		// cannot overtake a reserved flush command on the same channel.
+		let mut state = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		if let Some(command) = state.pop_front() {
+			state.record_sent(sent_motor_effect(&command));
+			permit.send(command);
+		}
+	}
+}
+
+pub(super) fn request_motion_events(kind: ProfileKind, id: u16, feedback: &FeedbackDispatcher) {
+	if kind.has_motion() {
+		// Ask the client for gyroscope and accelerometer events.
+		for motion_type in [MotionType::Acceleration, MotionType::Gyroscope] {
+			feedback.send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
+				id,
+				report_rate: 100,
+				motion_type: motion_type as u8,
+			}));
+		}
+	}
+}
+
 pub(crate) struct Gamepad {
 	/// The virtual pad that buttons, sticks, triggers, touchpad and motion go to.
 	pad: Pad,
+	/// The client's controller index (0-15).
+	id: u16,
+	/// Non-blocking feedback dispatcher that flushes queued commands when the control channel drains.
+	feedback: FeedbackDispatcher,
 	/// The pad stands in for a wired DualSense, as its client did not play the haptics.
 	lacks_haptics: bool,
 	/// The next touch contact number (7 bits).
@@ -589,7 +1095,7 @@ impl Pad {
 
 /// Where the client's touches go on the virtual pad's touch points ([`PadState::touch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TouchLayout {
+pub(super) enum TouchLayout {
 	/// Each finger (pointer 0 and 1) has its own point on the whole touchpad.
 	Fingers,
 	/// Two touchpads on a pad with one: the left one is the touchpad's left half, the right one
@@ -601,7 +1107,7 @@ enum TouchLayout {
 }
 
 impl TouchLayout {
-	fn new(profile: ProfileKind, dual_touchpad: bool) -> Self {
+	pub(super) fn new(profile: ProfileKind, dual_touchpad: bool) -> Self {
 		match profile {
 			ProfileKind::SteamController => Self::Trackpads { dual: dual_touchpad },
 			_ if dual_touchpad => Self::Halves,
@@ -625,6 +1131,43 @@ impl TouchLayout {
 			},
 			Self::Trackpads { dual: false } => (finger == 0).then_some((0, touch.x)),
 		}
+	}
+
+	pub(super) fn apply_to_pad_state(
+		self,
+		touch: &GamepadTouch,
+		next_touch_id: &mut u8,
+		state: &mut virtual_pad::PadState,
+	) {
+		let pressed = match touch.event_type {
+			GamepadTouch::DOWN | GamepadTouch::MOVE => true,
+			GamepadTouch::UP | GamepadTouch::CANCEL | GamepadTouch::HOVER_LEAVE => false,
+			GamepadTouch::CANCEL_ALL => {
+				state.touch.iter_mut().for_each(|point| point.active = false);
+				return;
+			},
+			// Hover and button-only events do not touch the pad.
+			_ => return,
+		};
+		let Some((slot, x)) = self.place(touch) else {
+			return;
+		};
+		let point = &mut state.touch[slot];
+		if !pressed {
+			point.active = false;
+			return;
+		}
+		if !point.active {
+			// A new contact gets a new number.
+			*next_touch_id = (*next_touch_id + 1) & 0x7F;
+			point.id = *next_touch_id;
+		}
+		*point = TouchPoint {
+			id: point.id,
+			active: true,
+			x,
+			y: touch.y,
+		};
 	}
 }
 
@@ -658,8 +1201,9 @@ impl Gamepad {
 				let sound = PadSound::new(id, config.microphone, feedback_tx.clone());
 				(Arc::new(sound), config)
 			});
+		let feedback = FeedbackDispatcher::new(feedback_tx, id);
 		let on_feedback = {
-			let feedback_tx = feedback_tx.clone();
+			let feedback_dispatcher = feedback.clone();
 			let sound = sound.as_ref().map(|(sound, _)| sound.clone());
 			move |feedback| {
 				let feedback = match (feedback, &sound) {
@@ -681,7 +1225,7 @@ impl Gamepad {
 				if !wanted {
 					return;
 				}
-				let _ = feedback_tx.blocking_send(feedback_command(id, feedback));
+				feedback_dispatcher.send(feedback_command(id, feedback));
 			}
 		};
 		let vhci = Vhci::new(vhci::CONTROLLER);
@@ -724,22 +1268,13 @@ impl Gamepad {
 			"Gamepad connected."
 		);
 
-		if kind.has_motion() {
-			// Ask the client for gyroscope and accelerometer events.
-			for motion_type in [MotionType::Acceleration, MotionType::Gyroscope] {
-				let _ = feedback_tx
-					.send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
-						id,
-						report_rate: 100,
-						motion_type: motion_type as u8,
-					}))
-					.await;
-			}
-		}
+		request_motion_events(kind, id, &feedback);
 
 		let touch_layout = TouchLayout::new(kind, info.has_capability(GamepadCapability::DualTouchpad));
 		let mut gamepad = Self {
 			pad,
+			id,
+			feedback,
 			lacks_haptics,
 			number,
 			next_touch_id: 0,
@@ -772,6 +1307,15 @@ impl Gamepad {
 		}
 	}
 
+	/// Send a rumble command for this gamepad without blocking, surviving transient channel saturation.
+	pub fn send_rumble(&self, low_frequency: u16, high_frequency: u16) {
+		self.feedback.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: self.id,
+			low_frequency,
+			high_frequency,
+		}));
+	}
+
 	/// Apply button flags to the gamepad.
 	pub fn set_pressed(&self, button_flags: u32) {
 		self.pad.update(|state| state.buttons = button_flags);
@@ -779,56 +1323,14 @@ impl Gamepad {
 
 	/// Apply a gamepad update (sticks, triggers) to the device.
 	pub fn apply_update(&self, update: &GamepadUpdate) {
-		self.pad.update(|state| {
-			state.left_stick = update.left_stick;
-			state.right_stick = update.right_stick;
-			state.left_trigger = update.left_trigger;
-			state.right_trigger = update.right_trigger;
-		});
+		self.pad.update(|state| update.apply_to_pad_state(state));
 	}
 
 	pub fn touch(&mut self, touch: &GamepadTouch) {
-		// The touch event types.
-		const DOWN: u8 = 0x01;
-		const UP: u8 = 0x02;
-		const MOVE: u8 = 0x03;
-		const CANCEL: u8 = 0x04;
-		const HOVER_LEAVE: u8 = 0x06;
-		const CANCEL_ALL: u8 = 0x07;
-
-		let pressed = match touch.event_type {
-			DOWN | MOVE => true,
-			UP | CANCEL | HOVER_LEAVE => false,
-			CANCEL_ALL => {
-				self.pad
-					.update(|state| state.touch.iter_mut().for_each(|point| point.active = false));
-				return;
-			},
-			// Hover and button-only events do not touch the pad.
-			_ => return,
-		};
-		let Some((slot, x)) = self.touch_layout.place(touch) else {
-			return;
-		};
+		let layout = self.touch_layout;
 		let next_touch_id = &mut self.next_touch_id;
-		self.pad.update(|state| {
-			let point = &mut state.touch[slot];
-			if !pressed {
-				point.active = false;
-				return;
-			}
-			if !point.active {
-				// A new contact gets a new number.
-				*next_touch_id = (*next_touch_id + 1) & 0x7F;
-				point.id = *next_touch_id;
-			}
-			*point = TouchPoint {
-				id: point.id,
-				active: true,
-				x,
-				y: touch.y,
-			};
-		});
+		self.pad
+			.update(|state| layout.apply_to_pad_state(touch, next_touch_id, state));
 	}
 
 	pub fn set_motion(&self, motion: &GamepadMotion) {
@@ -1088,5 +1590,547 @@ mod tests {
 		let right = TouchLayout::new(ProfileKind::SteamController, false);
 		assert_eq!(right.place(&touch(0, 0, 0.5)), Some((0, 0.5)));
 		assert_eq!(right.place(&touch(0, 1, 0.5)), None);
+	}
+
+	#[tokio::test]
+	async fn motion_enable_and_rumble_stop_survive_transient_channel_saturation() {
+		let (feedback_tx, mut feedback_rx) = mpsc::channel(4);
+
+		// Fill the channel to capacity before the motion-capable pad connects.
+		for i in 0..4u8 {
+			feedback_tx
+				.try_send(FeedbackCommand::Extension {
+					kind: STEAM_HAPTIC_MESSAGE,
+					body: vec![i],
+				})
+				.unwrap();
+		}
+
+		// Connect a motion-capable pad (DualSense) while the channel is completely full.
+		let pad_id = 1u16;
+		let dispatcher = FeedbackDispatcher::new(feedback_tx, pad_id);
+		request_motion_events(ProfileKind::DualSense, pad_id, &dispatcher);
+
+		// Queue a rumble start followed by a rumble stop while still saturated, plus a
+		// burst of extension messages to prove saturation cannot evict rumble stop or motion enable.
+		dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 45_000,
+			high_frequency: 30_000,
+		}));
+		dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 0,
+			high_frequency: 0,
+		}));
+		for i in 0..(MAX_PENDING_EXTENSION_FEEDBACK + 16) {
+			dispatcher.send(FeedbackCommand::Extension {
+				kind: STEAM_SETTINGS_MESSAGE,
+				body: vec![i as u8],
+			});
+		}
+
+		// Drain while the pad/dispatcher stays connected (no drop and no second connect).
+		let expected_total = 4 + 2 + 1 + MAX_PENDING_EXTENSION_FEEDBACK;
+		let mut enabled_motion_axes = Vec::new();
+		let mut rumble_commands = Vec::new();
+		let mut settings_extensions = Vec::new();
+		for _ in 0..expected_total {
+			let command = tokio::time::timeout(std::time::Duration::from_secs(1), feedback_rx.recv())
+				.await
+				.expect("feedback flush should not stall while pad remains connected")
+				.expect("feedback channel should remain open while dispatcher is alive");
+			match command {
+				FeedbackCommand::EnableMotionEvent(cmd) if cmd.id == pad_id => {
+					enabled_motion_axes.push((cmd.motion_type, cmd.report_rate));
+				},
+				FeedbackCommand::Rumble(cmd) if cmd.id == pad_id => {
+					rumble_commands.push((cmd.low_frequency, cmd.high_frequency));
+				},
+				FeedbackCommand::Extension {
+					kind: STEAM_SETTINGS_MESSAGE,
+					body,
+				} => {
+					settings_extensions.push(body);
+				},
+				_ => {},
+			}
+		}
+
+		assert_eq!(
+			enabled_motion_axes,
+			vec![
+				(MotionType::Acceleration as u8, 100),
+				(MotionType::Gyroscope as u8, 100),
+			],
+			"both Acceleration and Gyroscope must be enabled once the channel drains without another connect"
+		);
+		assert_eq!(
+			rumble_commands,
+			vec![(0, 0)],
+			"replaceable rumble state should coalesce to the final rumble stop and survive saturation"
+		);
+		assert_eq!(
+			settings_extensions.len(),
+			MAX_PENDING_EXTENSION_FEEDBACK,
+			"non-replaceable Extension commands must not be coalesced (only FIFO-bounded)"
+		);
+		assert_eq!(settings_extensions.first().unwrap(), &vec![16u8]);
+		assert_eq!(
+			settings_extensions.last().unwrap(),
+			&vec![(MAX_PENDING_EXTENSION_FEEDBACK + 15) as u8]
+		);
+
+		// Dropping the dispatcher cleanly closes the channel once drained.
+		drop(dispatcher);
+		assert!(
+			tokio::time::timeout(std::time::Duration::from_secs(1), feedback_rx.recv())
+				.await
+				.expect("channel closure should not stall")
+				.is_none()
+		);
+	}
+
+	#[tokio::test]
+	async fn non_replaceable_extensions_are_not_coalesced_while_replaceable_state_is() {
+		let (feedback_tx, mut feedback_rx) = mpsc::channel(1);
+		// Occupy the single channel slot.
+		feedback_tx
+			.try_send(FeedbackCommand::Extension {
+				kind: 0x1234,
+				body: vec![0xFF],
+			})
+			.unwrap();
+
+		let dispatcher = FeedbackDispatcher::new(feedback_tx, 0);
+		// Queue two distinct Extension messages with the exact same kind.
+		dispatcher.send(FeedbackCommand::Extension {
+			kind: STEAM_SETTINGS_MESSAGE,
+			body: vec![1, 2, 3],
+		});
+		dispatcher.send(FeedbackCommand::Extension {
+			kind: STEAM_SETTINGS_MESSAGE,
+			body: vec![4, 5, 6],
+		});
+		// Queue two SetLed updates for the same pad (replaceable state).
+		dispatcher.send(FeedbackCommand::SetLed(SetLedCommand {
+			id: 0,
+			rgb: (10, 20, 30),
+		}));
+		dispatcher.send(FeedbackCommand::SetLed(SetLedCommand {
+			id: 0,
+			rgb: (40, 50, 60),
+		}));
+		// Queue a rumble stop after a non-zero rumble.
+		dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: 0,
+			low_frequency: 1000,
+			high_frequency: 2000,
+		}));
+		dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: 0,
+			low_frequency: 0,
+			high_frequency: 0,
+		}));
+		drop(dispatcher);
+
+		let mut extensions = Vec::new();
+		let mut leds = Vec::new();
+		let mut rumbles = Vec::new();
+		while let Some(command) = tokio::time::timeout(std::time::Duration::from_secs(1), feedback_rx.recv())
+			.await
+			.expect("feedback flush should not stall")
+		{
+			match command {
+				FeedbackCommand::Extension {
+					kind: STEAM_SETTINGS_MESSAGE,
+					body,
+				} => extensions.push(body),
+				FeedbackCommand::SetLed(cmd) => leds.push(cmd.rgb),
+				FeedbackCommand::Rumble(cmd) => rumbles.push((cmd.low_frequency, cmd.high_frequency)),
+				_ => {},
+			}
+		}
+
+		assert_eq!(extensions, vec![vec![1, 2, 3], vec![4, 5, 6]]);
+		assert_eq!(leds, vec![(40, 50, 60)]);
+		assert_eq!(rumbles, vec![(0, 0)]);
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn pad_replacement_prevents_retired_rumble_from_overtaking_newer_state() {
+		const PRODUCTION_FEEDBACK_CAPACITY: usize = 64;
+		let (feedback_tx, mut feedback_rx) = mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+		let pad_id = 1u16;
+		let other_pad_id = 2u16;
+
+		// Fill all 64 slots of the client feedback channel.
+		for i in 0..PRODUCTION_FEEDBACK_CAPACITY {
+			feedback_tx
+				.try_send(FeedbackCommand::Extension {
+					kind: STEAM_HAPTIC_MESSAGE,
+					body: vec![i as u8],
+				})
+				.unwrap();
+		}
+
+		// Queue pending feedback for pad 1 and an unrelated pad 2 on the same client channel,
+		// then retire pad 1's dispatcher (as happens when `gains_haptics` replaces a pad).
+		let old_dispatcher = FeedbackDispatcher::new(feedback_tx.clone(), pad_id);
+		let other_dispatcher = FeedbackDispatcher::new(feedback_tx.clone(), other_pad_id);
+		old_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 45_000,
+			high_frequency: 45_000,
+		}));
+		other_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: other_pad_id,
+			low_frequency: 12_000,
+			high_frequency: 12_000,
+		}));
+		drop(old_dispatcher);
+
+		// Before yielding, free three slots and replace pad 1 with a fresh dispatcher on
+		// the same client sender, requesting both DualSense motion axes and rumble 0.
+		for _ in 0..3 {
+			feedback_rx.try_recv().unwrap();
+		}
+		let replacement = FeedbackDispatcher::new(feedback_tx.clone(), pad_id);
+		request_motion_events(ProfileKind::DualSense, pad_id, &replacement);
+		replacement.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 0,
+			high_frequency: 0,
+		}));
+
+		// Drop all senders and drain the channel.
+		drop(replacement);
+		drop(other_dispatcher);
+		drop(feedback_tx);
+
+		let mut enabled_motion_axes = Vec::new();
+		let mut pad_rumbles = Vec::new();
+		let mut other_pad_rumbles = Vec::new();
+		while let Some(command) = tokio::time::timeout(std::time::Duration::from_secs(1), feedback_rx.recv())
+			.await
+			.expect("feedback drain should not stall")
+		{
+			match command {
+				FeedbackCommand::EnableMotionEvent(cmd) if cmd.id == pad_id => {
+					enabled_motion_axes.push((cmd.motion_type, cmd.report_rate));
+				},
+				FeedbackCommand::Rumble(cmd) if cmd.id == pad_id => {
+					pad_rumbles.push((cmd.low_frequency, cmd.high_frequency));
+				},
+				FeedbackCommand::Rumble(cmd) if cmd.id == other_pad_id => {
+					other_pad_rumbles.push((cmd.low_frequency, cmd.high_frequency));
+				},
+				_ => {},
+			}
+		}
+
+		assert_eq!(
+			enabled_motion_axes,
+			vec![
+				(MotionType::Acceleration as u8, 100),
+				(MotionType::Gyroscope as u8, 100),
+			],
+			"both DualSense motion axes must arrive for the replacement pad"
+		);
+		assert_eq!(
+			pad_rumbles.last().copied(),
+			Some((0, 0)),
+			"retired rumble must not overtake the replacement pad's zero rumble"
+		);
+		assert_eq!(
+			pad_rumbles,
+			vec![(0, 0)],
+			"stale queued rumble from the retired pad should be superseded"
+		);
+		assert_eq!(
+			other_pad_rumbles,
+			vec![(12_000, 12_000), (0, 0)],
+			"replacing pad 1 must not discard pending feedback for other slots, and dropping the last dispatcher must send its terminal stop"
+		);
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn pad_replacement_preserves_queued_stop_when_start_already_got_through() {
+		const PRODUCTION_FEEDBACK_CAPACITY: usize = 64;
+		let (feedback_tx, mut feedback_rx) = mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+		let pad_id = 1u16;
+
+		// Send rumble 45000 (gets through into the channel), fill the remaining 63 slots,
+		// then queue rumble 0 and drop the old dispatcher.
+		let old_dispatcher = FeedbackDispatcher::new(feedback_tx.clone(), pad_id);
+		old_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 45_000,
+			high_frequency: 45_000,
+		}));
+		for i in 0..(PRODUCTION_FEEDBACK_CAPACITY - 1) {
+			feedback_tx
+				.try_send(FeedbackCommand::Extension {
+					kind: STEAM_HAPTIC_MESSAGE,
+					body: vec![i as u8],
+				})
+				.unwrap();
+		}
+		old_dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 0,
+			high_frequency: 0,
+		}));
+		drop(old_dispatcher);
+
+		// Before yielding, replace the same slot and only request motion events (as Gamepad::new does),
+		// without sending any new rumble.
+		let replacement = FeedbackDispatcher::new(feedback_tx.clone(), pad_id);
+		request_motion_events(ProfileKind::DualSense, pad_id, &replacement);
+		drop(replacement);
+		drop(feedback_tx);
+
+		let mut enabled_motion_axes = Vec::new();
+		let mut pad_rumbles = Vec::new();
+		while let Some(command) = tokio::time::timeout(std::time::Duration::from_secs(1), feedback_rx.recv())
+			.await
+			.expect("feedback drain should not stall")
+		{
+			match command {
+				FeedbackCommand::EnableMotionEvent(cmd) if cmd.id == pad_id => {
+					enabled_motion_axes.push((cmd.motion_type, cmd.report_rate));
+				},
+				FeedbackCommand::Rumble(cmd) if cmd.id == pad_id => {
+					pad_rumbles.push((cmd.low_frequency, cmd.high_frequency));
+				},
+				_ => {},
+			}
+		}
+
+		assert_eq!(
+			pad_rumbles,
+			vec![(45_000, 45_000), (0, 0)],
+			"queued stop must be preserved on replacement when the start already reached the client channel"
+		);
+		assert_eq!(
+			enabled_motion_axes,
+			vec![
+				(MotionType::Acceleration as u8, 100),
+				(MotionType::Gyroscope as u8, 100),
+			],
+			"both DualSense motion axes must still arrive for the replacement pad"
+		);
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn dropping_last_dispatcher_sends_terminal_zeros_before_discarding_channel_state() {
+		const PRODUCTION_FEEDBACK_CAPACITY: usize = 64;
+		let (feedback_tx, mut feedback_rx) = mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+		let pad_id = 1u16;
+
+		// Send nonzero rumble and trigger rumble while keeping the client sender alive,
+		// then drop the last dispatcher and wait for its flush task to exit.
+		let dispatcher = FeedbackDispatcher::new(feedback_tx.clone(), pad_id);
+		let weak_state = Arc::downgrade(&dispatcher.shared);
+		dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: pad_id,
+			low_frequency: 45_000,
+			high_frequency: 30_000,
+		}));
+		dispatcher.send(FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+			id: pad_id,
+			left: 20_000,
+			right: 15_000,
+		}));
+		drop(dispatcher);
+
+		tokio::time::timeout(std::time::Duration::from_secs(1), async {
+			while weak_state.strong_count() > 0 {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("flush task should exit after sending terminal zeros");
+
+		// A new dispatcher on the same slot starts fresh and does not duplicate zeros.
+		let fresh = FeedbackDispatcher::new(feedback_tx.clone(), pad_id);
+		let fresh_weak = Arc::downgrade(&fresh.shared);
+		drop(fresh);
+		tokio::time::timeout(std::time::Duration::from_secs(1), async {
+			while fresh_weak.strong_count() > 0 {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("fresh dispatcher flush task should exit cleanly");
+
+		drop(feedback_tx);
+
+		let mut rumbles = Vec::new();
+		let mut trigger_rumbles = Vec::new();
+		while let Some(command) = feedback_rx.recv().await {
+			match command {
+				FeedbackCommand::Rumble(cmd) if cmd.id == pad_id => {
+					rumbles.push((cmd.low_frequency, cmd.high_frequency));
+				},
+				FeedbackCommand::RumbleTriggers(cmd) if cmd.id == pad_id => {
+					trigger_rumbles.push((cmd.left, cmd.right));
+				},
+				_ => {},
+			}
+		}
+
+		assert_eq!(
+			rumbles,
+			vec![(45_000, 30_000), (0, 0)],
+			"terminal rumble zero must be sent before discarding the last channel state"
+		);
+		assert_eq!(
+			trigger_rumbles,
+			vec![(20_000, 15_000), (0, 0)],
+			"terminal trigger rumble zero must be sent before discarding the last channel state"
+		);
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn still_live_peer_keeps_rumble_and_explicit_stop_is_not_duplicated() {
+		const PRODUCTION_FEEDBACK_CAPACITY: usize = 64;
+		let (feedback_tx, mut feedback_rx) = mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+
+		// 1. A still-live peer keeps its rumble when another dispatcher on the same channel drops.
+		let pad1 = FeedbackDispatcher::new(feedback_tx.clone(), 1);
+		let peer = FeedbackDispatcher::new(feedback_tx.clone(), 2);
+		let weak_state = Arc::downgrade(&peer.shared);
+		pad1.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: 1,
+			low_frequency: 45_000,
+			high_frequency: 45_000,
+		}));
+		peer.send(FeedbackCommand::Rumble(RumbleCommand {
+			id: 2,
+			low_frequency: 12_000,
+			high_frequency: 12_000,
+		}));
+		drop(pad1);
+
+		for _ in 0..5 {
+			tokio::task::yield_now().await;
+		}
+		assert!(
+			weak_state.strong_count() > 0,
+			"channel state must stay alive while peer dispatcher is live"
+		);
+
+		let mut peer_rumbles_while_live = Vec::new();
+		while let Ok(command) = feedback_rx.try_recv() {
+			if let FeedbackCommand::Rumble(cmd) = command
+				&& cmd.id == 2
+			{
+				peer_rumbles_while_live.push((cmd.low_frequency, cmd.high_frequency));
+			}
+		}
+		assert_eq!(
+			peer_rumbles_while_live,
+			vec![(12_000, 12_000)],
+			"still-live peer must keep its rumble without receiving a terminal zero"
+		);
+
+		// Dropping the last dispatcher sends terminal zeros and exits.
+		drop(peer);
+		tokio::time::timeout(std::time::Duration::from_secs(1), async {
+			while weak_state.strong_count() > 0 {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("flush task should exit after last peer drops");
+
+		let mut peer_rumbles_after_drop = Vec::new();
+		while let Ok(command) = feedback_rx.try_recv() {
+			if let FeedbackCommand::Rumble(cmd) = command
+				&& cmd.id == 2
+			{
+				peer_rumbles_after_drop.push((cmd.low_frequency, cmd.high_frequency));
+			}
+		}
+		assert_eq!(
+			peer_rumbles_after_drop,
+			vec![(0, 0)],
+			"peer must receive its terminal zero once the last dispatcher drops"
+		);
+
+		// 2. An explicit stop (both fast-path and queued under saturation) is not duplicated on drop.
+		for saturated in [false, true] {
+			let (tx, mut rx) = mpsc::channel(PRODUCTION_FEEDBACK_CAPACITY);
+			let dispatcher = FeedbackDispatcher::new(tx.clone(), 1);
+			let weak = Arc::downgrade(&dispatcher.shared);
+			dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+				id: 1,
+				low_frequency: 45_000,
+				high_frequency: 45_000,
+			}));
+			dispatcher.send(FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+				id: 1,
+				left: 20_000,
+				right: 20_000,
+			}));
+			if saturated {
+				for i in 0..(PRODUCTION_FEEDBACK_CAPACITY - 2) {
+					tx.try_send(FeedbackCommand::Extension {
+						kind: STEAM_HAPTIC_MESSAGE,
+						body: vec![i as u8],
+					})
+					.unwrap();
+				}
+			}
+			dispatcher.send(FeedbackCommand::Rumble(RumbleCommand {
+				id: 1,
+				low_frequency: 0,
+				high_frequency: 0,
+			}));
+			dispatcher.send(FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+				id: 1,
+				left: 0,
+				right: 0,
+			}));
+			drop(dispatcher);
+			drop(tx);
+
+			let mut rumbles = Vec::new();
+			let mut trigger_rumbles = Vec::new();
+			while let Some(command) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+				.await
+				.expect("explicit stop drain should not stall")
+			{
+				match command {
+					FeedbackCommand::Rumble(cmd) if cmd.id == 1 => {
+						rumbles.push((cmd.low_frequency, cmd.high_frequency));
+					},
+					FeedbackCommand::RumbleTriggers(cmd) if cmd.id == 1 => {
+						trigger_rumbles.push((cmd.left, cmd.right));
+					},
+					_ => {},
+				}
+			}
+
+			tokio::time::timeout(std::time::Duration::from_secs(1), async {
+				while weak.strong_count() > 0 {
+					tokio::task::yield_now().await;
+				}
+			})
+			.await
+			.expect("flush task should exit cleanly");
+
+			assert_eq!(
+				rumbles,
+				vec![(45_000, 45_000), (0, 0)],
+				"saturated={saturated}: explicit rumble stop must not be duplicated"
+			);
+			assert_eq!(
+				trigger_rumbles,
+				vec![(20_000, 20_000), (0, 0)],
+				"saturated={saturated}: explicit trigger rumble stop must not be duplicated"
+			);
+		}
 	}
 }
